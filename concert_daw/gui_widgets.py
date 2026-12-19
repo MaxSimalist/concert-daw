@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QFileDialog, QFrame, QHB
                                QVBoxLayout, QWidget)
 
 from audio_engine import FADER_MIN_DB, TrackRuntime, db_to_gain
-from model import MAX_OUTPUTS, PluginState
+from model import MAX_OUTPUTS, PluginState, route_width
 from plugin_host import PEDALBOARD_AVAILABLE, PEDALBOARD_ERROR, default_vst3_dir
 import dsp
 from gui_fx import CompDialog, EqDialog
@@ -215,9 +215,11 @@ class TrackStrip(DragStripMixin, QFrame):
         cap.setObjectName("caption")
         lay.addWidget(cap)
         self.out_combo = QComboBox()
-        ch = max(1, rt.channels)
+        ch = route_width(rt.channels)
         for first in range(1, MAX_OUTPUTS - ch + 2):
-            self.out_combo.addItem(f"Out {first}" if ch == 1 else f"Out {first}–{first + ch - 1}", first)
+            label = (f"Out {first}–{first + 1} (моно)" if rt.channels <= 1
+                     else f"Out {first}–{first + ch - 1}")
+            self.out_combo.addItem(label, first)
         idx = self.out_combo.findData(self.cfg.output)
         self.out_combo.setCurrentIndex(max(0, idx))
         self.out_combo.currentIndexChanged.connect(self._on_output)
@@ -312,15 +314,19 @@ class TrackStrip(DragStripMixin, QFrame):
         self._update_route_warning()
 
     def _update_route_warning(self) -> None:
-        last = self.cfg.output + max(1, self.rt.channels) - 1
+        w = route_width(self.rt.channels)
+        last = self.cfg.output + w - 1
         bad = (not self.stereo_mix) and bool(self.num_outputs) and last > self.num_outputs
         self.out_combo.setProperty("warn", bad)
         if self.stereo_mix:
             tip = "Режим без пульта: дорожка звучит в колонках. Выход запомнится для работы с X32"
         elif bad:
             tip = f"У устройства только {self.num_outputs} выходов — дорожка не звучит!"
+        elif self.rt.channels <= 1:
+            tip = (f"Моно-дорожка звучит сразу на двух выходах X32: Out {self.cfg.output} и Out {self.cfg.output + 1}. "
+                   "Первый выход выбирается вручную.")
         else:
-            tip = "Физический выход карты X-USB (Card Out) пульта"
+            tip = "Физический выход(ы) карты X-USB (Card Out) пульта — выбирается вручную"
         self.out_combo.setToolTip(tip)
         repolish(self.out_combo)
 

@@ -754,12 +754,16 @@ class AudioEngine:
                     outdata[:, 0] += buf[:, 0]
                     outdata[:, 1] += buf[:, 1]
                 continue
-            # С пультом: дорожка → столбец(цы) outdata = физический(е) выход(ы) X32
+            # С пультом: дорожка → столбец(цы) outdata = физический(е) выход(ы) X32.
+            # Моно-дорожка дублируется на два соседних выхода (N и N+1), как стерео.
             first = t.output - 1
-            for c in range(t.channels):
+            n_ch = buf.shape[1]                  # после VST моно могло стать стерео
+            for c in range(n_ch):
                 oc = first + c
                 if 0 <= oc < n_out:
                     outdata[:, oc] += buf[:, c]
+            if n_ch == 1 and 0 <= first and first + 1 < n_out:
+                outdata[:, first + 1] += buf[:, 0]
 
         if self.metro_on:                       # метроном, привязанный к долям песни
             self._metro_render(outdata, pos, self.metro_offset, frames)

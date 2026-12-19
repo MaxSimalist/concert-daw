@@ -33,6 +33,11 @@ except ImportError:  # модель можно импортировать и б�
 AUDIO_EXTENSIONS = {".wav", ".wave", ".aif", ".aiff", ".flac", ".mp3", ".ogg"}
 MAX_OUTPUTS = 32  # X-USB / X-LIVE: 32 канала USB-аудио в каждую сторону
 
+
+def route_width(channels: int) -> int:
+    """Сколько выходов занимает дорожка: моно дублируется на два (N и N+1), стерео — два."""
+    return 2 if channels <= 1 else channels
+
 # Подсказки авто-роутинга по имени файла (если дорожку с таким именем
 # ещё ни разу не роутили вручную). Регулярка → первый выход (1-based).
 KEYWORD_HINTS: list[tuple[str, int]] = [
@@ -292,20 +297,22 @@ class Song:
                 self.duration = max(self.duration, dur)
         used: set[int] = set()
         for t in self.tracks:
-            used.update(range(t.output, t.output + max(1, t.channels)))
+            used.update(range(t.output, t.output + route_width(t.channels)))
         assigned: dict[Path, int] = {}
         # 1-й проход: дорожки, для которых роутинг известен (кэш / ключевые слова)
         for p, ch in probes:
             out = _known_output(p.stem, routing_defaults)
-            if out and out + ch - 1 <= MAX_OUTPUTS and not used.intersection(range(out, out + ch)):
+            w = route_width(ch)
+            if out and out + w - 1 <= MAX_OUTPUTS and not used.intersection(range(out, out + w)):
                 assigned[p] = out
-                used.update(range(out, out + ch))
+                used.update(range(out, out + w))
         # 2-й проход: остальным — первые свободные выходы подряд
         for p, ch in probes:
             if p not in assigned:
+                w = route_width(ch)
                 out = _first_free(used, ch)
                 assigned[p] = out
-                used.update(range(out, out + ch))
+                used.update(range(out, out + w))
         for p, ch in probes:
             self.tracks.append(TrackConfig(file=str(p), name=p.stem, output=assigned[p], channels=ch))
         self.tracks.sort(key=lambda t: t.output)  # стрипы в микшере идут по номерам выходов
@@ -530,8 +537,9 @@ def _known_output(stem: str, routing_defaults: dict[str, int]) -> Optional[int]:
 
 
 def _first_free(used: set[int], channels: int) -> int:
-    for first in range(1, MAX_OUTPUTS - channels + 2):
-        if not used.intersection(range(first, first + channels)):
+    w = route_width(channels)
+    for first in range(1, MAX_OUTPUTS - w + 2):
+        if not used.intersection(range(first, first + w)):
             return first
     return 1  # все 32 заняты — пользователь переназначит вручную
 
