@@ -33,6 +33,8 @@ def caption(text: str) -> QLabel:
 # График АЧХ / ФЧХ / когерентности
 # ══════════════════════════════════════════════════════════════════════════════
 class RoomPlot(QWidget):
+    """Быстрый график: все кривые строятся по лог-сетке (≤480 точек) с кэшем координат."""
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumHeight(340)
@@ -41,7 +43,12 @@ class RoomPlot(QWidget):
         self.smooth_frac = 3
         self.mode = "transfer"          # transfer | rta
         self.grid = room_eq.log_grid(20.0, 20000.0, 48)
+        self._grid_lf = np.log2(self.grid)
+        self._xs: Optional[np.ndarray] = None
         self._hover_x: Optional[int] = None
+        self._sm: Optional[np.ndarray] = None
+        self._fit_lf: Optional[np.ndarray] = None
+        self._fit_pv: Optional[np.ndarray] = None
         self.setMouseTracking(True)
 
     def set_mode(self, mode: str) -> None:
@@ -51,10 +58,32 @@ class RoomPlot(QWidget):
     def set_data(self, data: dict, fit: Optional[dict] = None) -> None:
         self.data = data
         self.fit = fit
+        self._recompute()
         self.update()
 
-    def _freq_to_x(self, f: float, left: float, width: float) -> float:
-        return left + (math.log10(max(f, 20.0) / 20.0) / 3.0) * width
+    def _recompute(self) -> None:
+        """Тяжёлые расчёты — только при новых данных, а не на каждом repaint/движении мыши."""
+        self._sm = None
+        self._fit_lf = self._fit_pv = None
+        if not self.data or "freq" not in self.data:
+            return
+        freqs = self.data["freq"]
+        if self.mode == "rta":
+            _, self._sm = room_eq.smooth_log(freqs, self.data["rta"], self.smooth_frac, grid=self.grid,
+                                             weights=np.maximum(self.data["coh"], 0.2))
+        else:
+            _, self._sm = room_eq.smooth_log(freqs, self.data["mag"], self.smooth_frac, grid=self.grid,
+                                             weights=np.maximum(self.data["coh"] - 0.25, 0.0))
+        if self.fit is not None:
+            self._fit_lf = np.log2(self.fit["grid"])
+            self._fit_pv = np.nan_to_num(self.fit["predicted"], nan=0.0)
+
+    def resizeEvent(self, e) -> None:
+        left, right = 52.0, 18.0
+        plot_w = max(50.0, self.width() - left - right)
+        lf0, lf1 = math.log10(20.0), math.log10(20000.0)
+        self._xs = left + ((np.log10(self.grid) - lf0) / (lf1 - lf0)) * plot_w
+        super().resizeEvent(e)
 
     def _x_to_freq(self, x: float, left: float, width: float) -> float:
         return 20.0 * (10.0 ** ((x - left) / max(width, 1.0) * 3.0))
@@ -70,12 +99,15 @@ class RoomPlot(QWidget):
         mag_h = (h - 34.0) * 0.64
         sub_y = top + mag_h + 22.0
         sub_h = max(40.0, h - sub_y - 22.0)
+        if self._xs is None or len(self._xs) != len(self.grid):
+            self.resizeEvent(None)
+        xs = self._xs
 
         # ── сетка частот ──
         octaves = [20, 31.5, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
         p.setFont(self.font())
         for f in octaves:
-            x = self._freq_to_x(f, left, plot_w)
+            x = left + (math.log10(f / 20.0) / 3.0) * plot_w
             p.setPen(QPen(QColor("#2b2d31"), 1))
             p.drawLine(QPointF(x, top), QPointF(x, sub_y + sub_h))
             label = f"{f / 1000:g}k" if f >= 1000 else f"{f:g}"
@@ -83,32 +115,22 @@ class RoomPlot(QWidget):
             p.drawText(QPointF(x - 14, h - 6), label)
 
         d = self.data
-        if not d or "freq" not in d:
+        if not d or "freq" not in d or self._sm is None:
             p.setPen(QColor("#6d717a"))
             p.drawText(self.rect().adjusted(0, 0, 0, -20), Qt.AlignCenter,
                        "Запустите генератор сигнала и выберите вход микрофона")
             return
 
-        freqs = d["freq"]
-        if self.mode == "rta":
-            grid, sm = room_eq.smooth_log(freqs, d["rta"], self.smooth_frac, grid=self.grid,
-                                          weights=np.maximum(d["coh"], 0.2))
-            curves = [(d["rta"], QColor("#3fc7eb"), 1, "Спектр микрофона (dB)")]
-            y_min, y_max = -90.0, 0.0
-        else:
-            grid, sm = room_eq.smooth_log(freqs, d["mag"], self.smooth_frac, grid=self.grid,
-                                          weights=np.maximum(d["coh"] - 0.25, 0.0))
-            curves = [(sm, QColor("#3fc7eb"), 2, "АЧХ системы")]
-            if self.fit is not None:
-                curves += [(self.fit["target"], QColor("#7f8b97"), 1, "Цель"),
-                           (self.fit["eq_db"], QColor("#f8a532"), 2, "Рекомендованный EQ"),
-                           (self.fit["predicted"], QColor("#48dd80"), 2, "Ожидается после EQ")]
-            y_min, y_max = -30.0, 15.0
+        y_min, y_max = (-90.0, 0.0) if self.mode == "rta" else (-30.0, 15.0)
+        span = y_max - y_min
+        curves = [(self._sm, QColor("#3fc7eb"), 2, "Спектр микрофона" if self.mode == "rta" else "АЧХ системы")]
+        if self.fit is not None and self.mode == "transfer":
+            curves += [(self.fit["target"], QColor("#7f8b97"), 1, "Цель"),
+                       (self.fit["eq_db"], QColor("#f8a532"), 2, "Рекомендованный EQ"),
+                       (self.fit["predicted"], QColor("#48dd80"), 2, "Ожидается после EQ")]
 
-        # ── горизонтальная сетка АЧХ ──
-        step = 10 if y_max - y_min > 30 else 15
-        for db in range(int(y_min), int(y_max) + 1, step):
-            y = top + (y_max - db) / (y_max - y_min) * mag_h
+        for db in range(int(y_min), int(y_max) + 1, 10):
+            y = top + (y_max - db) / span * mag_h
             p.setPen(QPen(QColor("#2b2d31"), 1))
             p.drawLine(QPointF(left, y), QPointF(left + plot_w, y))
             p.setPen(QColor("#8d929a"))
@@ -116,10 +138,10 @@ class RoomPlot(QWidget):
 
         def draw_curve(vals, color, thick, dash=False):
             poly = QPolygonF()
-            for f, v in zip(grid, vals):
-                if np.isfinite(v):
-                    y = top + (y_max - np.clip(v, y_min, y_max)) / (y_max - y_min) * mag_h
-                    poly.append(QPointF(self._freq_to_x(f, left, plot_w), y))
+            v = np.clip(np.nan_to_num(vals, nan=y_min), y_min, y_max)
+            ys = top + (y_max - v) / span * mag_h
+            for x, yy in zip(xs, ys):
+                poly.append(QPointF(float(x), float(yy)))
             pen = QPen(color, thick)
             if dash:
                 pen.setStyle(Qt.DashLine)
@@ -128,9 +150,8 @@ class RoomPlot(QWidget):
                 p.drawPolyline(poly)
 
         for i, (vals, color, thick, _name) in enumerate(curves):
-            draw_curve(vals, color, thick, dash=(i == 1 and self.fit is not None))
+            draw_curve(vals, color, thick, dash=(i == 1 and self.fit is not None and self.mode == "transfer"))
 
-        # ── легенда ──
         lx = left + 8.0
         for _vals, color, _t, name in curves:
             p.setPen(QPen(color, 3))
@@ -139,52 +160,56 @@ class RoomPlot(QWidget):
             p.drawText(QPointF(lx + 20, top + 10), name)
             lx += 22 + p.fontMetrics().horizontalAdvance(name)
 
-        # ── нижняя панель: когерентность + ФЧХ ──
+        # ── нижняя панель: когерентность и ФЧХ по той же лог-сетке ──
         p.setPen(QPen(QColor("#2b2d31"), 1))
         p.drawRect(QRectF(left, sub_y, plot_w, sub_h))
         p.setPen(QColor("#8d929a"))
         p.drawText(QPointF(2, sub_y + 10), "γ²")
         p.drawText(QPointF(2, sub_y + sub_h), "°")
 
+        freqs = d["freq"]
+        mask = (freqs >= 20.0) & (freqs <= 20000.0)
+        f_m = freqs[mask]
+        coh_m = d["coh"][mask]
         coh_poly = QPolygonF()
-        for f, c in zip(grid, d["coh"]):
-            y = sub_y + (1.0 - float(c)) * sub_h
-            coh_poly.append(QPointF(self._freq_to_x(f, left, plot_w), y))
+        for f, c in zip(f_m[::max(1, len(f_m) // 480)], coh_m[::max(1, len(f_m) // 480)]):
+            x = left + (math.log10(f / 20.0) / 3.0) * plot_w
+            coh_poly.append(QPointF(x, sub_y + (1.0 - float(c)) * sub_h))
         if len(coh_poly) > 1:
             p.setPen(QPen(QColor("#b47aff"), 1.5))
             p.drawPolyline(coh_poly)
 
         if self.mode == "transfer":
+            ph_m = d["phase"][mask]
             ph_poly = QPolygonF()
-            for f, ph in zip(freqs, d["phase"]):
-                if 20 <= f <= 20000:
-                    y = sub_y + (180.0 - float(ph)) / 360.0 * sub_h
-                    ph_poly.append(QPointF(self._freq_to_x(f, left, plot_w), y))
+            step = max(1, len(f_m) // 480)
+            for f, ph in zip(f_m[::step], ph_m[::step]):
+                x = left + (math.log10(f / 20.0) / 3.0) * plot_w
+                y = sub_y + (180.0 - float(ph)) / 360.0 * sub_h
+                ph_poly.append(QPointF(x, y))
             p.setPen(QPen(QColor("#f2d43b"), 1))
             if len(ph_poly) > 1:
                 p.drawPolyline(ph_poly)
 
-        # ── курсор при наведении ──
         if self._hover_x is not None and left <= self._hover_x <= left + plot_w:
             f = self._x_to_freq(self._hover_x, left, plot_w)
+            lf = math.log2(f)
             p.setPen(QPen(QColor("#5c5f66"), 1, Qt.DotLine))
             p.drawLine(QPointF(self._hover_x, top), QPointF(self._hover_x, sub_y + sub_h))
             info = f"{f:.0f} Гц"
-            if len(grid) > 1:
-                v = float(np.interp(math.log2(f), np.log2(grid), np.nan_to_num(sm, nan=0.0)))
-                info += f"  АЧХ {v:+.1f} дБ"
-            if self.fit is not None:
-                fg = self.fit["grid"]
-                pv = self.fit["predicted"]
-                if len(fg) > 1:
-                    pv_interp = float(np.interp(math.log2(f), np.log2(fg), np.nan_to_num(pv, nan=0.0)))
-                    info += f"  → {pv_interp:+.1f} дБ"
+            if self._sm is not None and np.isfinite(self._sm).any():
+                good = np.isfinite(self._sm)
+                info += f"  АЧХ {float(np.interp(lf, self._grid_lf[good], self._sm[good])):+.1f} дБ"
+            if self._fit_lf is not None and len(self._fit_lf) > 1:
+                info += f"  → {float(np.interp(lf, self._fit_lf, self._fit_pv)):+.1f} дБ"
             p.setPen(QColor("#e6eaee"))
             p.drawText(QPointF(min(self._hover_x + 8, left + plot_w - 230), top + mag_h - 8), info)
 
     def mouseMoveEvent(self, e) -> None:
-        self._hover_x = int(e.position().x())
-        self.update()
+        x = int(e.position().x())
+        if x != self._hover_x:
+            self._hover_x = x
+            self.update()
 
     def leaveEvent(self, _e) -> None:
         self._hover_x = None
@@ -211,6 +236,8 @@ class RoomDialog(QDialog):
         self._own_sig.active = True
         from collections import deque
         self._usb_q = deque(maxlen=32)
+        self._ref_q = deque(maxlen=32)
+        self._last_seen = -1
         self._engine_noise = False
         self._engine_mic = False
 
@@ -398,7 +425,7 @@ class RoomDialog(QDialog):
 
         self._rebuild_streams()
         self.timer = QTimer(self)
-        self.timer.setInterval(100)
+        self.timer.setInterval(150)
         self.timer.timeout.connect(self._tick)
         self.timer.start()
 
@@ -473,6 +500,7 @@ class RoomDialog(QDialog):
                         pass
         self._own_kind = ""
         self._usb_q.clear()
+        self._ref_q.clear()
 
     @staticmethod
     def _wasapi_extra(idx: int):
@@ -522,6 +550,7 @@ class RoomDialog(QDialog):
             outdata[:n, 0] += sig[:n]
             if outdata.shape[1] > 1:
                 outdata[:n, 1] += sig[:n]
+            self._ref_q.append(sig[:n].copy())
             self._on_mic_block(indata, frames)
 
         try:
@@ -541,6 +570,7 @@ class RoomDialog(QDialog):
         outdata[:n, 0] += sig[:n]
         if outdata.shape[1] > 1:
             outdata[:n, 1] += sig[:n]
+        self._ref_q.append(sig[:n].copy())
 
     def _on_mic_block(self, indata, _frames, _t=None, _s=None) -> None:
         if len(self._usb_q) < 32:
@@ -631,6 +661,7 @@ class RoomDialog(QDialog):
             outdata[:n, 0] += sig[:n]
             if outdata.shape[1] > 1:
                 outdata[:n, 1] += sig[:n]
+            self._ref_q.append(sig[:n].copy())
             self._on_mic_block(indata, frames)
 
         return sd.Stream(device=(in_idx, out_idx), channels=(in_ch, 2), samplerate=int(self.sr),
@@ -675,28 +706,35 @@ class RoomDialog(QDialog):
         self.table.setRowCount(0)
         self.result_lbl.setText("Усреднение сброшено — накопите сигнал заново.")
 
+    @staticmethod
+    def _drain(q) -> np.ndarray:
+        blocks = []
+        while q:
+            try:
+                blocks.append(q.popleft())
+            except IndexError:
+                break
+        return np.concatenate(blocks).astype(np.float32) if blocks else np.zeros(0, np.float32)
+
     # ── цикл опроса ──
     def _tick(self) -> None:
         gain = 10.0 ** (self.gain_spin.value() / 20.0)
         if self._engine_mic:
             ref, mic = self.engine.read_taps(16384)
         else:
-            ref = self.engine.read_ref(16384) if self._engine_noise else np.zeros(0, np.float32)
-            blocks = []
-            while self._usb_q:
-                try:
-                    blocks.append(self._usb_q.popleft())
-                except IndexError:
-                    break
-            mic = np.concatenate(blocks).astype(np.float32) if blocks else np.zeros(0, np.float32)
+            ref = self.engine.read_ref(16384) if self._engine_noise else self._drain(self._ref_q)
+            mic = self._drain(self._usb_q)
         if mic.size:
             mic = mic * gain
             self.analyzer.feed(ref, mic)
-        res = self.analyzer.result()
         if self._engine_noise and not self.engine.is_open and self.gen_btn.isChecked():
             self.stats.setText("⚠ Звуковой поток Concert DAW не открыт — генератор не звучит. "
                                "Выберите устройство в Настройки → Звук или отдельную карту выше.")
             return
+        if self.analyzer.frames_seen == self._last_seen:
+            return
+        self._last_seen = self.analyzer.frames_seen
+        res = self.analyzer.result()
         if not res["ready"]:
             return
         self.plot.set_data(res, self.fit)
