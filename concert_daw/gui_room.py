@@ -170,10 +170,15 @@ class RoomPlot(QWidget):
             p.setPen(QPen(QColor("#5c5f66"), 1, Qt.DotLine))
             p.drawLine(QPointF(self._hover_x, top), QPointF(self._hover_x, sub_y + sub_h))
             info = f"{f:.0f} Гц"
-            if len(grid) > 1 and np.isfinite(sm[np.argmin(np.abs(grid - f))]):
-                info += f"  АЧХ {sm[np.argmin(np.abs(grid - f))]:+.1f} дБ"
-            if self.fit is not None and np.isfinite(self.fit["predicted"][np.argmin(np.abs(grid - f))]):
-                info += f"  → {self.fit['predicted'][np.argmin(np.abs(grid - f))]:+.1f} дБ"
+            if len(grid) > 1:
+                v = float(np.interp(math.log2(f), np.log2(grid), np.nan_to_num(sm, nan=0.0)))
+                info += f"  АЧХ {v:+.1f} дБ"
+            if self.fit is not None:
+                fg = self.fit["grid"]
+                pv = self.fit["predicted"]
+                if len(fg) > 1:
+                    pv_interp = float(np.interp(math.log2(f), np.log2(fg), np.nan_to_num(pv, nan=0.0)))
+                    info += f"  → {pv_interp:+.1f} дБ"
             p.setPen(QColor("#e6eaee"))
             p.drawText(QPointF(min(self._hover_x + 8, left + plot_w - 230), top + mag_h - 8), info)
 
