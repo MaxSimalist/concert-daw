@@ -198,22 +198,30 @@ class RoomDialog(QDialog):
         self.sr = float(self.engine.samplerate)
         self.analyzer = room_eq.TransferAnalyzer(self.sr, 16384, 0.15)
         self.fit: Optional[dict] = None
-        self._usb_stream = None
+        # Собственный поток диалога (если выбрано устройство, отличное от основного движка)
+        self._own_stream = None          # sd.Stream (дуплекс) или sd.OutputStream / sd.InputStream
+        self._aux_stream = None          # второй поток при смешанных хост-API
+        self._own_kind = ""              # "duplex" | "out" | "in"
+        self._own_sig = room_eq.TestSignal(self.sr)
+        self._own_sig.active = True
         from collections import deque
         self._usb_q = deque(maxlen=32)
+        self._engine_noise = False
+        self._engine_mic = False
 
         self.setWindowTitle("Настройка звука — акустика и эквалайзер")
-        self.resize(1180, 820)
-        self.setMinimumSize(900, 640)
+        self.resize(1180, 840)
+        self.setMinimumSize(920, 660)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(10, 10, 10, 10)
         root.setSpacing(8)
 
-        # ── Генератор и вход ──
-        top = QHBoxLayout()
-        gen_box = QGroupBox("Тестовый сигнал")
+        # ── Генератор: независимое устройство воспроизведения и канал ──
+        gen_box = QGroupBox("Тестовый сигнал — устройство воспроизведения и канал")
         g_lay = FlowLayout(gen_box)
+        self.noise_dev_combo = QComboBox()
+        self.noise_dev_combo.setMinimumWidth(230)
         self.kind_combo = QComboBox()
         for k, label in (("pink", "Розовый шум"), ("white", "Белый шум"), ("sine", "Тон 1 кГц"),
                          ("sweep", "Лог-свип 20–20k")):
@@ -223,41 +231,28 @@ class RoomDialog(QDialog):
         self.level_spin.setValue(-20.0)
         self.level_spin.setSuffix(" дБFS")
         self.out_combo = QComboBox()
-        self.out_combo.setMinimumWidth(190)
+        self.out_combo.setMinimumWidth(160)
         self.stereo_chk = QCheckBox("на пару (L/R)")
         self.stereo_chk.setChecked(True)
-        self.stereo_chk.setToolTip("Монофонический шум подаётся сразу на два соседних выхода N и N+1")
         self.gen_btn = QPushButton("▶ Запустить шум")
         self.gen_btn.setCheckable(True)
         self.gen_btn.setStyleSheet("QPushButton:checked { background: #2f6b4f; color: white; font-weight: 700; }")
-        for lbl, w in (("Сигнал", self.kind_combo), ("Уровень", self.level_spin),
-                       ("Канал отправки", self.out_combo)):
+        for lbl, w in (("Устройство", self.noise_dev_combo), ("Сигнал", self.kind_combo),
+                       ("Уровень", self.level_spin), ("Канал", self.out_combo)):
             g_lay.addWidget(QLabel(lbl))
             g_lay.addWidget(w)
         g_lay.addWidget(self.stereo_chk)
         g_lay.addWidget(self.gen_btn)
-        top.addWidget(gen_box, 3)
+        root.addWidget(gen_box)
 
-        mic_box = QGroupBox("Измерительный микрофон")
+        # ── Микрофон: независимое устройство ввода ──
+        mic_box = QGroupBox("Измерительный микрофон — устройство ввода и канал")
         m_lay = FlowLayout(mic_box)
         self.src_combo = QComboBox()
-        self.src_combo.addItem("Вход пульта X32 (X-USB)", "x32")
-        for d in room_eq_devices():
-            self.src_combo.addItem(f"Микрофон: {d[1]}", ("usb", d[0]))
-        if self.engine.device is None or not self.engine.device.is_x32:
-            want = default_room_mic_index()
-            for i in range(1, self.src_combo.count()):
-                data = self.src_combo.itemData(i)
-                if isinstance(data, tuple) and data[1] == want:
-                    self.src_combo.setCurrentIndex(i)
-                    break
-            else:
-                if self.src_combo.count() > 1:
-                    self.src_combo.setCurrentIndex(1)
+        self.src_combo.setMinimumWidth(230)
         self.mic_ch_combo = QComboBox()
         self.mic_ch_combo.setMinimumWidth(170)
-        self.mic_ch_combo.setToolTip("Канал пульта, в который воткнут измерительный микрофон "
-                                     "(сигнал должен идти на USB-выход этого канала)")
+        self.mic_ch_combo.setToolTip("Канал пульта, в который воткнут измерительный микрофон")
         self.ch_spin = QSpinBox()
         self.ch_spin.setRange(1, 2)
         self.ch_spin.setValue(1)
@@ -265,24 +260,24 @@ class RoomDialog(QDialog):
         self.gain_spin.setRange(-24.0, 60.0)
         self.gain_spin.setValue(0.0)
         self.gain_spin.setSuffix(" дБ")
-        for lbl, w in (("Источник", self.src_combo), ("Канал микрофона", self.mic_ch_combo), ("", self.ch_spin),
-                       ("Чувствит.", self.gain_spin)):
+        for lbl, w in (("Устройство", self.src_combo), ("Канал микрофона", self.mic_ch_combo),
+                       ("", self.ch_spin), ("Чувствит.", self.gain_spin)):
             m_lay.addWidget(QLabel(lbl))
             m_lay.addWidget(w)
-        top.addWidget(mic_box, 3)
-        root.addLayout(top)
-        self._refresh_channel_lists()
+        root.addWidget(mic_box)
 
-        warn = QLabel("⚠ Начинайте с низкого уровня (−20…−30 дБFS), чтобы не повредить слух и акустику. "
-                      "Петля «выход X32 → вход X32» кабелем — калибровка задержки и микрофона.")
+        warn = QLabel("💡 Шум и микрофон могут быть на РАЗНЫХ устройствах (например, шум → Avid, микрофон → встроенный). "
+                      "Если выбрано одно и то же не-ASIO устройство — открывается один дуплексный поток. "
+                      "Начинайте с −20…−30 дБFS; при закрытии окна шум выключается.")
         warn.setObjectName("caption")
         warn.setStyleSheet("color: #d9a441; letter-spacing: 0;")
+        warn.setWordWrap(True)
         root.addWidget(warn)
 
         # ── График ──
         self.plot = RoomPlot()
         root.addWidget(self.plot, 1)
-        self.stats = QLabel("Окно: 16384  ·  Режим: АЧХ системы (H1)  ·  Запустите генератор")
+        self.stats = QLabel("Запустите генератор")
         self.stats.setObjectName("caption")
         root.addWidget(self.stats)
 
@@ -374,14 +369,18 @@ class RoomDialog(QDialog):
         root.addWidget(eq_box)
 
         no_focus(self.gen_btn, self.fit_btn, self.x32_btn, self.track_btn, self.copy_btn, self.reset_btn)
+        self._fill_device_lists()
+        self._refresh_channel_lists()
+
         self.gen_btn.toggled.connect(self._toggle_gen)
-        self.kind_combo.currentIndexChanged.connect(self._apply_gen_params)
-        self.out_combo.currentIndexChanged.connect(self._apply_gen_params)
-        self.level_spin.valueChanged.connect(self._apply_gen_params)
-        self.stereo_chk.toggled.connect(lambda _c: (self._refresh_channel_lists(), self._apply_gen_params()))
-        self.src_combo.currentIndexChanged.connect(self._apply_mic_source)
-        self.mic_ch_combo.currentIndexChanged.connect(self._apply_mic_source)
-        self.ch_spin.valueChanged.connect(self._apply_mic_source)
+        self.noise_dev_combo.currentIndexChanged.connect(self._devices_changed)
+        self.src_combo.currentIndexChanged.connect(self._devices_changed)
+        self.mic_ch_combo.currentIndexChanged.connect(self._devices_changed)
+        self.ch_spin.valueChanged.connect(self._devices_changed)
+        self.kind_combo.currentIndexChanged.connect(self._apply_params)
+        self.out_combo.currentIndexChanged.connect(self._apply_params)
+        self.level_spin.valueChanged.connect(self._apply_params)
+        self.stereo_chk.toggled.connect(lambda _c: (self._refresh_channel_lists(), self._devices_changed()))
         self.mode_combo.currentIndexChanged.connect(self._mode_changed)
         self.fft_combo.currentIndexChanged.connect(self._fft_changed)
         self.smooth_combo.currentIndexChanged.connect(
@@ -392,110 +391,269 @@ class RoomDialog(QDialog):
         self.track_btn.clicked.connect(self._apply_track)
         self.copy_btn.clicked.connect(self._copy_table)
 
-        self._apply_mic_source()
+        self._rebuild_streams()
         self.timer = QTimer(self)
         self.timer.setInterval(100)
         self.timer.timeout.connect(self._tick)
         self.timer.start()
 
-    # ── генератор ──
-    def _toggle_gen(self, on: bool) -> None:
-        self._apply_gen_params()
-        self.gen_btn.setText("■ Остановить шум" if on else "▶ Запустить шум")
-        if on and self.main.engine.is_playing:
-            QMessageBox.information(self, "Генератор", "Сейчас играет трек — тестовый сигнал смешивается с ним. "
-                                    "Для чистой калибровки остановите воспроизведение.")
+    # ── списки устройств ──
+    def _fill_device_lists(self) -> None:
+        from audio_engine import list_output_devices
+        self.noise_dev_combo.blockSignals(True)
+        self.noise_dev_combo.clear()
+        self.noise_dev_combo.addItem("Как у Concert DAW (основной движок)", None)
+        for d in list_output_devices():
+            if "x-usb" in d.name.lower() or "x-live" in d.name.lower():
+                continue
+            self.noise_dev_combo.addItem(f"[{d.hostapi}] {d.name}", d.index)
+        self.noise_dev_combo.setCurrentIndex(0)
+        self.noise_dev_combo.blockSignals(False)
 
-    def _apply_gen_params(self, *_a) -> None:
-        self.engine.set_test_signal(self.gen_btn.isChecked(), self.kind_combo.currentData(),
-                                    self.level_spin.value(), self.out_combo.currentData(),
-                                    self.stereo_chk.isChecked())
+        self.src_combo.blockSignals(True)
+        self.src_combo.clear()
+        if self.engine.device is not None and self.engine.device.is_x32:
+            self.src_combo.addItem(f"Вход пульта {self.engine.device.name}", None)
+        else:
+            self.src_combo.addItem("Основной движок (если открыт вход X32)", None)
+        for idx, label in room_eq_devices():
+            self.src_combo.addItem(label, idx)
+        want = default_room_mic_index()
+        if not (self.engine.device is not None and self.engine.device.is_x32):
+            for i in range(1, self.src_combo.count()):
+                if self.src_combo.itemData(i) == want:
+                    self.src_combo.setCurrentIndex(i)
+                    break
+        self.src_combo.blockSignals(False)
 
-    # ── каналы пульта и микрофон ──
     def _refresh_channel_lists(self) -> None:
-        """Подписи каналов отправки шума и входа микрофона — с названиями каналов пульта X32.
-        Без пульта: стереовыход звуковой карты ПК (1–2) и любой USB/встроенный микрофон."""
-        has_x32 = bool(self.osc.sock is not None) and not self.engine.stereo_mix
         try:
-            names = self.main._console_channel_names() if has_x32 else {}
+            names = self.main._console_channel_names()
         except Exception:
             names = {}
+        has_x32 = bool(self.osc.sock is not None) and not self.engine.stereo_mix
         prev_out = self.out_combo.currentData() or 1
         prev_in = self.mic_ch_combo.currentData() or 1
         pair = self.stereo_chk.isChecked()
         self.out_combo.blockSignals(True)
         self.out_combo.clear()
-        if not has_x32 and self.engine.device is not None and not self.engine.device.is_x32:
-            max_ch = max(2, int(self.engine.device.outputs))
-            for n in range(1, min(max_ch, 32) + 1):
-                self.out_combo.addItem(f"Выход {n}–{n + 1} (звуковая карта)" if n == 1 else f"Выход {n}", n)
-        else:
-            for n in range(1, 33):
-                nm = names.get(n, "")
-                suffix = f" — {nm}" if nm else ""
-                label = (f"Out {n:02d}–{n + 1:02d}{suffix}" if (pair and n < 32) else f"Out {n:02d}{suffix}")
-                self.out_combo.addItem(label, n)
+        for n in range(1, 33):
+            nm = names.get(n, "") if has_x32 else ""
+            suffix = f" — {nm}" if nm else ""
+            label = (f"Out {n:02d}–{n + 1:02d}{suffix}" if (pair and n < 32) else f"Out {n:02d}{suffix}")
+            self.out_combo.addItem(label, n)
         self.out_combo.setCurrentIndex(max(0, self.out_combo.findData(prev_out)))
         self.out_combo.blockSignals(False)
 
         self.mic_ch_combo.blockSignals(True)
         self.mic_ch_combo.clear()
         for n in range(1, 33):
-            nm = names.get(n, "")
+            nm = names.get(n, "") if has_x32 else ""
             self.mic_ch_combo.addItem(f"Канал {n:02d}" + (f" — {nm}" if nm else ""), n)
         self.mic_ch_combo.setCurrentIndex(max(0, self.mic_ch_combo.findData(prev_in)))
         self.mic_ch_combo.blockSignals(False)
         if hasattr(self, "x32_btn"):
             self.x32_btn.setEnabled(bool(self.osc.sock is not None))
-            self.x32_btn.setToolTip("Записать подобранный EQ на выбранный канал/шину пульта"
-                                    if self.osc.sock is not None else "Пульт X32 не подключён — примените EQ к дорожке")
 
-    def _apply_mic_source(self, *_a) -> None:
-        self._close_usb()
-        src = self.src_combo.currentData()
-        if src == "x32":
-            self.mic_ch_combo.setVisible(True)
-            self.ch_spin.setVisible(False)
-            self.engine.set_mic_tap(int(self.mic_ch_combo.currentData()))
-        else:
-            self.mic_ch_combo.setVisible(False)
-            self.ch_spin.setVisible(True)
+    # ── управление потоками (без зависаний и конфликтов) ──
+    def _close_own(self) -> None:
+        for attr in ("_own_stream", "_aux_stream"):
+            st = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if st is not None:
+                for fn in ("stop", "close"):
+                    try:
+                        getattr(st, fn)()
+                    except Exception:
+                        pass
+        self._own_kind = ""
+        self._usb_q.clear()
+
+    @staticmethod
+    def _wasapi_extra(idx: int):
+        import sounddevice as sd
+        try:
+            info = sd.query_devices(idx)
+            if "wasapi" in sd.query_hostapis(info["hostapi"])["name"].lower():
+                return sd.WasapiSettings(auto_convert=True)
+        except Exception:
+            pass
+        return None
+
+    def _open_out(self, idx: int, ch: int):
+        import sounddevice as sd
+        extra = self._wasapi_extra(idx)
+        try:
+            return sd.OutputStream(device=idx, channels=ch, samplerate=int(self.sr), dtype="float32",
+                                   latency=0.04, extra_settings=extra, callback=self._own_out_cb)
+        except Exception:
+            native = int(sd.query_devices(idx)["default_samplerate"]) or 44100
+            if native == int(self.sr):
+                raise
+            return sd.OutputStream(device=idx, channels=ch, samplerate=native, dtype="float32",
+                                   latency=0.04, extra_settings=extra, callback=self._own_out_cb)
+
+    def _open_in(self, idx: int, ch: int):
+        import sounddevice as sd
+        extra = self._wasapi_extra(idx)
+        try:
+            return sd.InputStream(device=idx, channels=ch, samplerate=int(self.sr), dtype="float32",
+                                  latency=0.04, extra_settings=extra, callback=self._on_mic_block)
+        except Exception:
+            native = int(sd.query_devices(idx)["default_samplerate"]) or 44100
+            if native == int(self.sr):
+                raise
+            return sd.InputStream(device=idx, channels=ch, samplerate=native, dtype="float32",
+                                  latency=0.04, extra_settings=extra, callback=self._on_mic_block)
+
+    def _open_duplex(self, idx: int, in_ch: int, out_ch: int):
+        import sounddevice as sd
+        extra = self._wasapi_extra(idx)
+
+        def cb(indata, outdata, frames, _t, _s):
+            outdata.fill(0.0)
+            sig = self._own_sig.render(frames)
+            n = min(frames, outdata.shape[0])
+            outdata[:n, 0] += sig[:n]
+            if outdata.shape[1] > 1:
+                outdata[:n, 1] += sig[:n]
+            self._on_mic_block(indata, frames)
+
+        try:
+            return sd.Stream(device=(idx, idx), channels=(in_ch, out_ch), samplerate=int(self.sr),
+                             dtype="float32", latency=0.04, extra_settings=extra, callback=cb)
+        except Exception:
+            native = int(sd.query_devices(idx)["default_samplerate"]) or 44100
+            if native == int(self.sr):
+                raise
+            return sd.Stream(device=(idx, idx), channels=(in_ch, out_ch), samplerate=native,
+                             dtype="float32", latency=0.04, extra_settings=extra, callback=cb)
+
+    def _own_out_cb(self, outdata, frames, _t, _s) -> None:
+        outdata.fill(0.0)
+        sig = self._own_sig.render(frames)
+        n = min(frames, outdata.shape[0])
+        outdata[:n, 0] += sig[:n]
+        if outdata.shape[1] > 1:
+            outdata[:n, 1] += sig[:n]
+
+    def _on_mic_block(self, indata, _frames, _t=None, _s=None) -> None:
+        if len(self._usb_q) < 32:
+            self._usb_q.append(indata[:, 0].copy())
+
+    def _devices_changed(self, *_a) -> None:
+        self._refresh_channel_lists()
+        self._rebuild_streams()
+
+    def _rebuild_streams(self) -> None:
+        """Перестраивает тракт генератора и микрофона по выбранным устройствам.
+        ASIO никогда не открывается вторым клиентом; для одной не-ASIO карты — один дуплекс."""
+        on = self.gen_btn.isChecked()
+        if self._engine_noise:
+            self.engine.set_test_signal(False)
+            self._engine_noise = False
+        if self._engine_mic:
             self.engine.set_mic_tap(0)
-            idx = src[1]
-            import sounddevice as sd
-            info = sd.query_devices(idx, "input")
-            max_ch = max(1, int(info["max_input_channels"]))
-            self.ch_spin.setRange(1, max_ch)
-            ch = min(int(self.ch_spin.value()), max_ch)
-            api_name = sd.query_hostapis(info["hostapi"])["name"].lower()
-            extra = None
-            if "wasapi" in api_name:
-                try:
-                    extra = sd.WasapiSettings(auto_convert=True)
-                except TypeError:
-                    extra = None
+            self._engine_mic = False
+        self._close_own()
+
+        noise_idx = self.noise_dev_combo.currentData()
+        mic_idx = self.src_combo.currentData()
+        m_ch = int(self.mic_ch_combo.currentData() or 1) if mic_idx is None else int(self.ch_spin.value())
+
+        # Конфликт двух разных ASIO-устройств невозможен
+        if noise_idx is not None and self.engine.device is not None and self.engine.device.is_asio:
+            if noise_idx != self.engine.device.index:
+                self.stats.setText("⚠ Основной движок занимает ASIO-пульт. Выберите «Как у Concert DAW» "
+                                   "или остановите звук в основных настройках.")
+                return
+            noise_idx = None
+        if mic_idx is not None and self.engine.device is not None and self.engine.device.is_asio \
+                and mic_idx == self.engine.device.index:
+            mic_idx = None
+
+        # Шум на выбранном устройстве + микрофон на выбранном устройстве → один дуплексный поток
+        # (вход и выход одной USB-карты в Windows — разные индексы, поэтому объединяем всегда).
+        if on and noise_idx is not None and mic_idx is not None:
             try:
-                self._usb_stream = sd.InputStream(device=idx, channels=ch, samplerate=int(self.sr),
-                                                  dtype="float32", extra_settings=extra, callback=self._on_usb)
+                st = self._open_duplex_pair(mic_idx, noise_idx, m_ch)
+                st.start()
+                self._own_stream, self._own_kind = st, "duplex"
             except Exception:
-                native = int(info["default_samplerate"]) or 44100
-                self._usb_stream = sd.InputStream(device=idx, channels=ch, samplerate=native,
-                                                  dtype="float32", extra_settings=extra, callback=self._on_usb)
-            self._usb_stream.start()
+                # Разные хост-API (например, WASAPI + MME) не дают дуплекс — два отдельных потока
+                try:
+                    self._aux_stream = self._open_in(mic_idx, m_ch)
+                    self._aux_stream.start()
+                    st = self._open_out(noise_idx, 2)
+                    st.start()
+                    self._own_stream, self._own_kind = st, "out"
+                except Exception as exc:
+                    self._close_own()
+                    self.stats.setText(f"Не удалось открыть устройства: {exc}")
+        else:
+            if on and noise_idx is not None:
+                try:
+                    st = self._open_out(noise_idx, 2)
+                    st.start()
+                    self._own_stream, self._own_kind = st, "out"
+                except Exception as exc:
+                    self.stats.setText(f"Не удалось открыть устройство генератора: {exc}")
+            elif on:
+                self._apply_engine_noise()
+
+            if mic_idx is None:
+                self.engine.set_mic_tap(m_ch)
+                self._engine_mic = True
+            else:
+                try:
+                    st = self._open_in(mic_idx, m_ch)
+                    st.start()
+                    self._own_stream, self._own_kind = st, "in"
+                except Exception as exc:
+                    self.stats.setText(f"Не удалось открыть микрофон: {exc}")
+        self._apply_params()
         self._reset_avg()
 
-    def _on_usb(self, indata, frames, _t, _s) -> None:
-        self._usb_q.append(indata[:, 0].copy())
+    def _open_duplex_pair(self, in_idx: int, out_idx: int, in_ch: int):
+        """Дуплексный поток, где вход и выход — РАЗНЫЕ не-ASIO устройства (PortAudio это умеет)."""
+        import sounddevice as sd
+        extra = self._wasapi_extra(in_idx)
 
-    def _close_usb(self) -> None:
-        if self._usb_stream is not None:
-            try:
-                self._usb_stream.stop()
-                self._usb_stream.close()
-            except Exception:
-                pass
-            self._usb_stream = None
-        self._usb_q.clear()
+        def cb(indata, outdata, frames, _t, _s):
+            outdata.fill(0.0)
+            sig = self._own_sig.render(frames)
+            n = min(frames, outdata.shape[0])
+            outdata[:n, 0] += sig[:n]
+            if outdata.shape[1] > 1:
+                outdata[:n, 1] += sig[:n]
+            self._on_mic_block(indata, frames)
+
+        return sd.Stream(device=(in_idx, out_idx), channels=(in_ch, 2), samplerate=int(self.sr),
+                         dtype="float32", latency=0.04, extra_settings=extra, callback=cb)
+
+    def _apply_engine_noise(self) -> None:
+        self.engine.set_test_signal(self.gen_btn.isChecked(), self.kind_combo.currentData(),
+                                    self.level_spin.value(), self.out_combo.currentData(),
+                                    self.stereo_chk.isChecked())
+        self._engine_noise = True
+
+    def _apply_params(self, *_a) -> None:
+        kind = self.kind_combo.currentData()
+        lvl = self.level_spin.value()
+        out = int(self.out_combo.currentData() or 1)
+        stereo = self.stereo_chk.isChecked()
+        if self._engine_noise:
+            self._apply_engine_noise()
+        else:
+            self._own_sig.set(True, kind, lvl, out, stereo)
+            self._own_sig._pos = 0
+
+    def _toggle_gen(self, on: bool) -> None:
+        self._rebuild_streams()
+        self.gen_btn.setText("■ Остановить шум" if on else "▶ Запустить шум")
+        if on and self._engine_noise and self.main.engine.is_playing:
+            QMessageBox.information(self, "Генератор", "Сейчас играет трек — тестовый сигнал смешивается с ним. "
+                                    "Для чистой калибровки остановите воспроизведение или выберите отдельное устройство.")
 
     def _mode_changed(self) -> None:
         self.plot.set_mode(self.mode_combo.currentData())
@@ -514,13 +672,11 @@ class RoomDialog(QDialog):
 
     # ── цикл опроса ──
     def _tick(self) -> None:
-        if self.engine.song is None and not self.engine.test_sig.active and self.mode_combo.currentData() == "transfer":
-            pass
         gain = 10.0 ** (self.gain_spin.value() / 20.0)
-        if self.src_combo.currentData() == "x32":
+        if self._engine_mic:
             ref, mic = self.engine.read_taps(16384)
         else:
-            ref = self.engine.read_ref(16384)
+            ref = self.engine.read_ref(16384) if self._engine_noise else np.zeros(0, np.float32)
             blocks = []
             while self._usb_q:
                 try:
@@ -532,9 +688,9 @@ class RoomDialog(QDialog):
             mic = mic * gain
             self.analyzer.feed(ref, mic)
         res = self.analyzer.result()
-        if not self.engine.is_open and self.engine.test_sig.active:
+        if self._engine_noise and not self.engine.is_open and self.gen_btn.isChecked():
             self.stats.setText("⚠ Звуковой поток Concert DAW не открыт — генератор не звучит. "
-                               "Выберите устройство в Настройки → Звук.")
+                               "Выберите устройство в Настройки → Звук или отдельную карту выше.")
             return
         if not res["ready"]:
             return
@@ -560,8 +716,7 @@ class RoomDialog(QDialog):
         bands = self.fit["bands"]
         self.table.setRowCount(len(bands))
         for i, b in enumerate(bands):
-            typ = "PEQ"
-            vals = [str(i + 1), f"{b['freq']:,.0f}", f"{b['gain']:+.1f}", f"{b['q']:.2f}", typ]
+            vals = [str(i + 1), f"{b['freq']:,.0f}", f"{b['gain']:+.1f}", f"{b['q']:.2f}", "PEQ"]
             for c, v in enumerate(vals):
                 item = QTableWidgetItem(v)
                 item.setTextAlignment(Qt.AlignCenter if c != 1 else Qt.AlignRight | Qt.AlignVCenter)
@@ -602,7 +757,6 @@ class RoomDialog(QDialog):
         if loaded is None:
             QMessageBox.information(self, "Дорожка", "Сначала выберите трек в плейлисте.")
             return
-        # Берём до 4 самых сильных полос — столько полос PEQ встроено в дорожку (dsp.py)
         top = sorted(self.fit["bands"], key=lambda b: abs(b["gain"]), reverse=True)[:4]
         top.sort(key=lambda b: b["freq"])
         import dsp
@@ -629,10 +783,16 @@ class RoomDialog(QDialog):
 
     def closeEvent(self, e) -> None:
         # Безопасность: при закрытии раздела генератор шума всегда выключается
+        self.gen_btn.blockSignals(True)
         self.gen_btn.setChecked(False)
-        self._toggle_gen(False)
-        self.engine.set_mic_tap(0)
-        self._close_usb()
+        self.gen_btn.blockSignals(False)
+        if self._engine_noise:
+            self.engine.set_test_signal(False)
+            self._engine_noise = False
+        if self._engine_mic:
+            self.engine.set_mic_tap(0)
+            self._engine_mic = False
+        self._close_own()
         self.timer.stop()
         super().closeEvent(e)
 

@@ -507,8 +507,13 @@ class AudioEngine:
                 self.duplex_inputs = device.inputs
             except Exception:
                 # Воспроизведение важнее записи: если драйвер не дал дуплекс —
-                # открываем только выходы, запись с пульта будет недоступна.
-                stream = None
+                # закрываем частично открытый хендл и открываем только выходы.
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+                    stream = None
         if stream is None:
             try:
                 stream = sd.OutputStream(device=device.index, channels=device.outputs,
@@ -519,6 +524,10 @@ class AudioEngine:
                 native = int(device.default_samplerate) or 44100
                 if native == samplerate:
                     raise
+                try:
+                    stream.close()
+                except Exception:
+                    pass
                 common["samplerate"] = native
                 stream = sd.OutputStream(device=device.index, channels=device.outputs,
                                          extra_settings=extra, callback=self._callback, **common)
@@ -529,7 +538,14 @@ class AudioEngine:
             for t in self._song.tracks:
                 t.ensure_scratch(blocksize * 2)
         self._make_metro_clicks(samplerate)
-        stream.start()
+        try:
+            stream.start()
+        except Exception:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            raise
         self.stream = stream
         self.device = device
         self.samplerate = samplerate
