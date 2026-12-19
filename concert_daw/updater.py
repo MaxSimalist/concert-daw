@@ -65,12 +65,62 @@ def _request(url: str, accept: str = "application/vnd.github+json"):
 
 
 class UpdateInfo:
-    def __init__(self, version: str, notes: str, url: str, page: str, asset: bool):
+    def __init__(self, version: str, notes: str, url: str, page: str, asset: bool,
+                 published: str = "", kind: str = "release"):
         self.version, self.notes, self.url, self.page, self.asset = version, notes, url, page, asset
+        self.published, self.kind = published, kind
 
     @property
     def newer(self) -> bool:
         return is_newer(self.version)
+
+    @property
+    def older(self) -> bool:
+        return parse_version(self.version) < parse_version(VERSION)
+
+
+def list_versions(repo: str = REPO) -> list[UpdateInfo]:
+    """Все опубликованные версии (релизы + теги vX.Y.Z), от новой к старой.
+
+    Позволяет не только обновиться, но и откатиться на любую старую версию:
+    архив нужного тега скачивается с GitHub и ставится тем же механизмом.
+    """
+    if not repo or "/" not in repo:
+        raise RuntimeError("адрес репозитория не задан (version.py → REPO)")
+    out: dict[str, UpdateInfo] = {}
+    errors = []
+    for endpoint in (f"{API}/repos/{repo}/releases?per_page=50", f"{API}/repos/{repo}/tags?per_page=100"):
+        try:
+            with _request(endpoint) as r:
+                items = json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            errors.append(f"GitHub {exc.code}")
+            continue
+        except (urllib.error.URLError, OSError) as exc:
+            raise RuntimeError(f"нет связи с GitHub ({getattr(exc, 'reason', exc)})") from None
+        for it in items:
+            tag = str(it.get("tag_name") or it.get("name") or "")
+            if not re.match(r"^[vV]?\d+(\.\d+)*", tag):
+                continue
+            ver = tag.lstrip("vV")
+            if "zipball_url" in it:                      # релиз
+                asset_url = ""
+                for a in it.get("assets") or []:
+                    nm = str(a.get("name", ""))
+                    if nm.lower().startswith(APP_DIR.lower()) and nm.lower().endswith(".zip"):
+                        asset_url = str(a.get("browser_download_url", ""))
+                        break
+                out[ver] = UpdateInfo(ver, str(it.get("body") or ""), asset_url or str(it.get("zipball_url", "")),
+                                      str(it.get("html_url", "")), bool(asset_url),
+                                      str(it.get("published_at") or "")[:10], "release")
+            elif ver not in out:                         # тег без релиза
+                out[ver] = UpdateInfo(ver, "", f"{API}/repos/{repo}/zipball/{tag}",
+                                      f"https://github.com/{repo}/tree/{tag}", False, "", "tag")
+    if not out:
+        if errors:
+            raise RuntimeError("; ".join(errors))
+        return _from_branch(repo)
+    return sorted(out.values(), key=lambda x: parse_version(x.version), reverse=True)
 
 
 def check(repo: str = REPO) -> UpdateInfo:

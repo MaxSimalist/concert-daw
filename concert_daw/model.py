@@ -380,6 +380,7 @@ class AppConfig:
     show_started: float = 0.0    # time.time() старта; 0 — не запущен (переживает перезапуск программы)
     update_auto: bool = True      # проверять обновления при запуске
     update_checked: float = 0.0   # когда последний раз проверяли обновления на GitHub (time.time())
+    update_ignored: list[str] = field(default_factory=list)  # версии, которые пользователь пропустил
     rec_to_song: bool = True      # после записи — каналы в трек фейдерами (выход на пульт, EQ, компрессор)
     rec_chosen: bool = False      # входы ещё ни разу не выбирали → первый REC сначала спросит
     rec_format: str = "PCM_24"    # PCM_24 | PCM_16 | FLOAT
