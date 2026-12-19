@@ -2572,6 +2572,7 @@ class MainWindow(QMainWindow):
         else:
             self.engine.set_loop(*region)
             self._status(f"Петля: {fmt_time(region[0])} – {fmt_time(region[1])} (L — выключить)")
+        self._schedule_save()
 
     def _current_markers(self) -> list:
         song = self.engine.song

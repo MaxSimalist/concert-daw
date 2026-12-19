@@ -541,8 +541,16 @@ class TimelinePanel(QWidget):
         changed = song is not self.song
         self.song, self.samplerate = song, samplerate
         if changed:
-            self.reset_loop()
+            self.reset_loop()                  # снимает петлю предыдущего трека и шлёт None в движок
             self._auto_fit = True              # новый трек — снова целиком
+            saved = song.loop_out() if song is not None else None
+            if saved is not None:
+                self.ruler.loop = saved
+                self.loop_btn.blockSignals(True)
+                self.loop_btn.setChecked(True)
+                self.loop_btn.blockSignals(False)
+                self.ruler.update()
+                self.loop_changed.emit(saved)    # включаем сохранённую петлю в движке
         self._update_markers()
         self._rebuild()
 
@@ -624,6 +632,8 @@ class TimelinePanel(QWidget):
 
     def _toggle_loop(self, on: bool) -> None:
         if not on:
+            if self.song is not None:
+                self.song.loop_on = False
             self.ruler.loop = None
             self.ruler.update()
             self.loop_changed.emit(None)
@@ -636,6 +646,10 @@ class TimelinePanel(QWidget):
             QMessageBox.information(self, "Петля", "Выделите участок мышью на любой дорожке "
                                     "или поставьте маркеры — петля будет между ними.")
             return
+        if self.song is not None:
+            self.song.loop_start = round(self.song.src_time(region[0]), 3)
+            self.song.loop_end = round(self.song.src_time(region[1]), 3)
+            self.song.loop_on = True
         self.ruler.loop = region
         self.ruler.update()
         self.loop_changed.emit(region)

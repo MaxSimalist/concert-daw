@@ -176,6 +176,9 @@ class Song:
     bpm: float = 0.0          # темп исходника (автоопределение); 0 — ещё не определён, -1 — не удалось
     beat_offset: float = 0.0  # время первой доли в исходнике, сек — для привязки метронома
     markers: list = field(default_factory=list)  # [{"t": сек исходника, "name": "Припев"}]
+    loop_on: bool = False       # сохранённая петля этого трека
+    loop_start: float = 0.0     # начало петли во времени исходника, сек (как маркеры)
+    loop_end: float = 0.0       # конец петли во времени исходника, сек
     x32_scene: int = -1       # сцена пульта при выборе/старте трека; -1 — не менять
     x32_snippet: int = -1     # сниппет пульта; -1 — не менять
     lufs: float = 0.0         # измеренная громкость музыки (без клика); 0 — не измерена, -99 — не удалось
@@ -210,6 +213,9 @@ class Song:
                    bpm=float(d.get("bpm", 0.0)),
                    beat_offset=float(d.get("beat_offset", 0.0)),
                    markers=[dict(m) for m in d.get("markers", []) if "t" in m],
+                   loop_on=bool(d.get("loop_on", False)),
+                   loop_start=float(d.get("loop_start", 0.0)),
+                   loop_end=float(d.get("loop_end", 0.0)),
                    x32_scene=int(d.get("x32_scene", -1)),
                    x32_snippet=int(d.get("x32_snippet", -1)),
                    lufs=float(d.get("lufs", 0.0)),
@@ -249,6 +255,15 @@ class Song:
         dur = self.output_duration or float("inf")
         res = [(self.out_time(m["t"]), m.get("name", "")) for m in self.markers]
         return sorted((t, n) for t, n in res if 0 <= t <= dur)
+
+    def loop_out(self) -> Optional[tuple[float, float]]:
+        """Сохранённая петля во времени воспроизведения или None."""
+        if not self.loop_on or self.loop_end <= self.loop_start:
+            return None
+        dur = self.output_duration
+        a = max(0.0, self.out_time(self.loop_start))
+        b = min(dur, self.out_time(self.loop_end)) if dur > 0 else self.out_time(self.loop_end)
+        return (a, b) if b - a >= 0.05 else None
 
     @property
     def source_bpm(self) -> float:
