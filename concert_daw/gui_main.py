@@ -894,7 +894,8 @@ class MainWindow(QMainWindow):
         self.autocue_btn.blockSignals(False)
 
         sound_changed = (r.device is not None and (
-            prev is None or r.device.name != prev.name or not self.engine.is_open
+            prev is None or r.device.index != prev.index or r.device.hostapi != prev.hostapi
+            or r.device.name != prev.name or not self.engine.is_open
             or r.samplerate != self.engine.samplerate or r.blocksize != self.engine.blocksize))
         if sound_changed:
             self._open_device(r.device, r.samplerate, r.blocksize, remember=True)

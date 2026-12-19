@@ -199,7 +199,8 @@ class RoomDialog(QDialog):
         self.analyzer = room_eq.TransferAnalyzer(self.sr, 16384, 0.15)
         self.fit: Optional[dict] = None
         self._usb_stream = None
-        self._usb_q: list[np.ndarray] = []
+        from collections import deque
+        self._usb_q = deque(maxlen=32)
 
         self.setWindowTitle("Настройка звука — акустика и эквалайзер")
         self.resize(1180, 820)
@@ -244,8 +245,15 @@ class RoomDialog(QDialog):
         for d in room_eq_devices():
             self.src_combo.addItem(f"Микрофон: {d[1]}", ("usb", d[0]))
         if self.engine.device is None or not self.engine.device.is_x32:
-            if self.src_combo.count() > 1:
-                self.src_combo.setCurrentIndex(1)   # без пульта — сразу системный/внешний микрофон
+            want = default_room_mic_index()
+            for i in range(1, self.src_combo.count()):
+                data = self.src_combo.itemData(i)
+                if isinstance(data, tuple) and data[1] == want:
+                    self.src_combo.setCurrentIndex(i)
+                    break
+            else:
+                if self.src_combo.count() > 1:
+                    self.src_combo.setCurrentIndex(1)
         self.mic_ch_combo = QComboBox()
         self.mic_ch_combo.setMinimumWidth(170)
         self.mic_ch_combo.setToolTip("Канал пульта, в который воткнут измерительный микрофон "
@@ -455,21 +463,29 @@ class RoomDialog(QDialog):
             self.engine.set_mic_tap(0)
             idx = src[1]
             import sounddevice as sd
+            info = sd.query_devices(idx, "input")
+            max_ch = max(1, int(info["max_input_channels"]))
+            self.ch_spin.setRange(1, max_ch)
+            ch = min(int(self.ch_spin.value()), max_ch)
+            api_name = sd.query_hostapis(info["hostapi"])["name"].lower()
+            extra = None
+            if "wasapi" in api_name:
+                try:
+                    extra = sd.WasapiSettings(auto_convert=True)
+                except TypeError:
+                    extra = None
             try:
-                info = sd.query_devices(idx, "input")
-                max_ch = max(1, int(info["max_input_channels"]))
-                self.ch_spin.setRange(1, max_ch)
-                ch = min(int(self.ch_spin.value()), max_ch)
                 self._usb_stream = sd.InputStream(device=idx, channels=ch, samplerate=int(self.sr),
-                                                  dtype="float32", callback=self._on_usb)
-                self._usb_stream.start()
-            except Exception as exc:
-                self.stats.setText(f"Не удалось открыть USB-микрофон: {exc}")
+                                                  dtype="float32", extra_settings=extra, callback=self._on_usb)
+            except Exception:
+                native = int(info["default_samplerate"]) or 44100
+                self._usb_stream = sd.InputStream(device=idx, channels=ch, samplerate=native,
+                                                  dtype="float32", extra_settings=extra, callback=self._on_usb)
+            self._usb_stream.start()
         self._reset_avg()
 
     def _on_usb(self, indata, frames, _t, _s) -> None:
-        if len(self._usb_q) < 32:
-            self._usb_q.append(indata[:, 0].copy())
+        self._usb_q.append(indata[:, 0].copy())
 
     def _close_usb(self) -> None:
         if self._usb_stream is not None:
@@ -505,13 +521,21 @@ class RoomDialog(QDialog):
             ref, mic = self.engine.read_taps(16384)
         else:
             ref = self.engine.read_ref(16384)
-            mic = (np.concatenate(self._usb_q) * gain).astype(np.float32) if self._usb_q else np.zeros(0, np.float32)
-            self._usb_q.clear()
+            blocks = []
+            while self._usb_q:
+                try:
+                    blocks.append(self._usb_q.popleft())
+                except IndexError:
+                    break
+            mic = np.concatenate(blocks).astype(np.float32) if blocks else np.zeros(0, np.float32)
         if mic.size:
             mic = mic * gain
-        if mic.size:
             self.analyzer.feed(ref, mic)
         res = self.analyzer.result()
+        if not self.engine.is_open and self.engine.test_sig.active:
+            self.stats.setText("⚠ Звуковой поток Concert DAW не открыт — генератор не звучит. "
+                               "Выберите устройство в Настройки → Звук.")
+            return
         if not res["ready"]:
             return
         self.plot.set_data(res, self.fit)
@@ -613,13 +637,28 @@ class RoomDialog(QDialog):
         super().closeEvent(e)
 
 
+def _is_virtual_mic(name: str) -> bool:
+    low = name.lower()
+    return any(k in low for k in ("переназначение", "stereo mix", "стерео микшер", "what u hear", "mix"))
+
+
 def room_eq_devices() -> list[tuple[int, str]]:
+    """Реальные микрофоны без дублей MME/DirectSound: ASIO → WASAPI → DirectSound → MME.
+    Виртуальные входы (Stereo Mix / «Переназначение…») помечаются и идут в конце списка."""
     try:
-        import sounddevice as sd
-        out = []
-        for i, d in enumerate(sd.query_devices()):
-            if d["max_input_channels"] > 0 and "x-usb" not in d["name"].lower():
-                out.append((i, d["name"]))
-        return out
+        from audio_engine import list_input_devices
+        devs = [d for d in list_input_devices() if "x-usb" not in d.name.lower() and "x-live" not in d.name.lower()]
+        devs.sort(key=lambda d: _is_virtual_mic(d.name))
+        return [(d.index, f"[{d.hostapi}] {d.name}" + (" (виртуальный вход)" if _is_virtual_mic(d.name) else ""))
+                for d in devs]
     except Exception:
         return []
+
+
+def default_room_mic_index() -> int:
+    try:
+        from audio_engine import default_input_device
+        d = default_input_device()
+        return d.index if d is not None else -1
+    except Exception:
+        return -1

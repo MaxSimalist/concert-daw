@@ -239,10 +239,20 @@ class SettingsDialog(QDialog):
             self.info.setText(f"Ошибка PortAudio: {exc}")
             return
         sel = 0
+        found = False
         for i, d in enumerate(self.devices):
             self.dev_combo.addItem(("★ " if d.is_x32 else "") + d.label)
-            if d.name == select_name:
-                sel = i
+            if not found and d.name == select_name:
+                sel, found = i, True
+        if not found:
+            # Сохранённое устройство не подключено — выбираем системный WASAPI-выход, а не MME (индекс 0)
+            from audio_engine import find_fallback_device
+            fb = find_fallback_device()
+            if fb is not None:
+                for i, d in enumerate(self.devices):
+                    if d.index == fb.index:
+                        sel = i
+                        break
         self.dev_combo.setCurrentIndex(sel)
         if any(d.is_x32 for d in self.devices):
             msg = "✔ ASIO-драйвер Behringer X32 найден (отмечен ★)."

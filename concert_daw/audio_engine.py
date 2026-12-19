@@ -152,8 +152,20 @@ def asio_available() -> bool:
     return any("asio" in h["name"].lower() for h in sd.query_hostapis())
 
 
+def _api_rank(hostapi: str) -> int:
+    """Порядок Windows-API без пульта: WASAPI (низкая задержка) → DirectSound → MME → WDM-KS."""
+    low = hostapi.lower()
+    if "wasapi" in low:
+        return 0
+    if "directsound" in low:
+        return 1
+    if "mme" in low:
+        return 2
+    return 3
+
+
 def list_output_devices() -> list[DeviceInfo]:
-    """Все устройства с выходами: сначала X32, потом прочие ASIO, потом остальное."""
+    """Все устройства с выходами: сначала X32, потом прочие ASIO, потом WASAPI → DirectSound → MME."""
     hostapis = sd.query_hostapis()
     result = []
     for idx, dev in enumerate(sd.query_devices()):
@@ -162,12 +174,12 @@ def list_output_devices() -> list[DeviceInfo]:
         result.append(DeviceInfo(idx, dev["name"], hostapis[dev["hostapi"]]["name"],
                                  int(dev["max_output_channels"]), float(dev["default_samplerate"]),
                                  int(dev.get("max_input_channels", 0))))
-    result.sort(key=lambda d: (not d.is_x32, not d.is_asio, d.hostapi, d.name))
+    result.sort(key=lambda d: (not d.is_x32, not d.is_asio, _api_rank(d.hostapi), d.name))
     return result
 
 
 def list_input_devices() -> list[DeviceInfo]:
-    """Устройства записи (для работы без ASIO-пульта): сначала WASAPI."""
+    """Устройства записи (для работы без ASIO-пульта): сначала ASIO, потом WASAPI → DirectSound → MME."""
     hostapis = sd.query_hostapis()
     result = []
     for idx, dev in enumerate(sd.query_devices()):
@@ -176,7 +188,7 @@ def list_input_devices() -> list[DeviceInfo]:
             continue
         result.append(DeviceInfo(idx, dev["name"], hostapis[dev["hostapi"]]["name"],
                                  int(dev["max_output_channels"]), float(dev["default_samplerate"]), n_in))
-    result.sort(key=lambda d: (not d.is_wasapi, d.hostapi, d.name))
+    result.sort(key=lambda d: (not d.is_asio, _api_rank(d.hostapi), d.name))
     return result
 
 
@@ -480,7 +492,7 @@ class AudioEngine:
             except TypeError:  # старый sounddevice без auto_convert
                 extra = None
         common = dict(samplerate=samplerate, blocksize=blocksize, dtype="float32",
-                      latency="low" if device.is_asio else "high",
+                      latency="low" if device.is_asio else 0.04,   # ~40 мс без ASIO вместо ~240 мс у "high"
                       clip_off=True,    # клиппинг делаем сами в коллбэке
                       dither_off=True)  # дизеринг при float→int32 не нужен
         self.duplex_inputs = 0
@@ -498,8 +510,19 @@ class AudioEngine:
                 # открываем только выходы, запись с пульта будет недоступна.
                 stream = None
         if stream is None:
-            stream = sd.OutputStream(device=device.index, channels=device.outputs,
-                                     extra_settings=extra, callback=self._callback, **common)
+            try:
+                stream = sd.OutputStream(device=device.index, channels=device.outputs,
+                                         extra_settings=extra, callback=self._callback, **common)
+            except Exception:
+                if device.is_asio:
+                    raise
+                native = int(device.default_samplerate) or 44100
+                if native == samplerate:
+                    raise
+                common["samplerate"] = native
+                stream = sd.OutputStream(device=device.index, channels=device.outputs,
+                                         extra_settings=extra, callback=self._callback, **common)
+                samplerate = native
         if self._song is not None and self._song.samplerate != samplerate:
             self._song = None  # загруженные данные на другой частоте — GUI перезагрузит песню
         if self._song is not None:
