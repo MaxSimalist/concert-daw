@@ -192,21 +192,98 @@ class TransferAnalyzer:
         half = self.nfft // 2
         peak = int(np.argmax(np.abs(ir[:half]))) if half > 0 else 0
         delay_ms = peak / self.sr * 1000.0
+        # Субсэмпловое уточнение пика (параболическая интерполяция по |ir|)
+        arrival_ms = delay_ms
+        if 1 <= peak < len(ir) - 1:
+            y0, y1, y2 = abs(ir[peak - 1]), abs(ir[peak]), abs(ir[peak + 1])
+            denom = y0 - 2.0 * y1 + y2
+            if abs(denom) > EPS:
+                frac = float(np.clip(0.5 * (y0 - y2) / denom, -0.5, 0.5))
+                arrival_ms = (peak + frac) / self.sr * 1000.0
+
+        # Первый приход (onset): начало главного лепестка ИХ (порог 20 % от пика).
+        # Для ФНЧ сабов пик огибающей запаздывает от группового времени фильтра,
+        # а для выравнивания сабов/топов важен именно момент начала звука.
+        mag_ir = np.abs(ir[:half])
+        onset = peak
+        if mag_ir.size and mag_ir[peak] > EPS:
+            thr = 0.2 * float(mag_ir[peak])
+            onset = peak
+            while onset > 0 and mag_ir[onset] > thr:
+                onset -= 1
+            if onset < peak and mag_ir[onset + 1] > mag_ir[onset]:
+                frac = float((thr - mag_ir[onset]) / max(mag_ir[onset + 1] - mag_ir[onset], EPS))
+                onset_f = onset + np.clip(frac, 0.0, 1.0)
+            else:
+                onset_f = float(peak)
+        else:
+            onset_f = float(peak)
+        onset_ms = float(onset_f) / self.sr * 1000.0
 
         freqs = np.fft.rfftfreq(self.nfft, 1.0 / self.sr)
-        # Фаза с поправкой на найденную задержку: убираем линейный набег -2π f τ
-        phase_shifted = H_reg * np.exp(1j * 2.0 * math.pi * freqs * (peak / self.sr))
+        # Фаза с поправкой на первый приход: убираем линейный набег -2π f τ
+        phase_shifted = H_reg * np.exp(1j * 2.0 * math.pi * freqs * (onset_f / self.sr))
         phase_deg = np.degrees(np.angle(phase_shifted))
 
         # Спектр микрофона (RTA): 0 dB ≈ полная шкала синуса
         norm = math.sqrt(float(np.mean(self.window * self.window)) * self.nfft / 2.0)
         rta = 20.0 * np.log10(np.maximum(np.sqrt(syy), EPS) / norm)
+        # Срез импульсного отклика: от -2 мс до +40 мс вокруг первого прихода (для вкладки сабов/топов)
+        ir_pk = float(np.max(mag_ir)) if mag_ir.size else 1.0
+        ir_start = max(0, onset - int(self.sr * 0.002))
+        ir_end = min(len(ir), ir_start + int(self.sr * 0.042))
+        ir_seg = ir[ir_start:ir_end] / max(ir_pk, EPS)
+        ir_t = np.arange(ir_start, ir_end) / self.sr * 1000.0 - float(onset_f) / self.sr * 1000.0
         return {
-            "freq": freqs, "mag": mag, "phase": phase_deg, "coh": coh, "rta": rta,
-            "delay_ms": delay_ms, "ref_level_db": 10.0 * np.log10(float(np.mean(sxx)) + EPS),
+            "freq": freqs, "mag": mag, "phase": phase_deg, "coh": coh, "rta": rta, "H": H_reg,
+            "ir": ir_seg, "ir_t": ir_t,
+            "delay_ms": delay_ms, "arrival_ms": arrival_ms, "onset_ms": onset_ms,
+            "ref_level_db": 10.0 * np.log10(float(np.mean(sxx)) + EPS),
             "mic_level_db": 10.0 * np.log10(float(np.mean(syy)) + EPS),
             "ready": bool(self.frames_seen >= self.nfft),
         }
+
+
+def wrap_deg(deg: float) -> float:
+    return (float(deg) + 180.0) % 360.0 - 180.0
+
+
+def phase_at(res: dict, fc: float) -> float:
+    """Фаза передаточной функции (с компенсацией задержки) на частоте fc, в градусах."""
+    freqs, H = res["freq"], res["H"]
+    i = int(np.clip(np.searchsorted(freqs, fc), 1, len(freqs) - 1))
+    f0, f1 = freqs[i - 1], freqs[i]
+    t = 0.0 if f1 == f0 else (fc - f0) / (f1 - f0)
+    h = H[i - 1] * (1.0 - t) + H[i] * t
+    tau = float(res.get("onset_ms", res["arrival_ms"])) / 1000.0
+    return wrap_deg(math.degrees(math.atan2(h.imag, h.real)) + 360.0 * fc * tau)
+
+
+def align_sub_top(sub: dict, top: dict, fc: float, sr: float = 48000.0) -> dict:
+    """Расчёт задержки для совмещения сабов и топов по первому приходу на частоте кроссовера.
+
+    Возвращает, кого задерживать (sub/top), на сколько мс и сэмплов, расстояние в метрах
+    и остаточную разницу фаз на fc после временного совмещения.
+    """
+    sub_ms = float(sub.get("onset_ms", sub["arrival_ms"]))
+    top_ms = float(top.get("onset_ms", top["arrival_ms"]))
+    dt_ms = sub_ms - top_ms
+    target = "top" if dt_ms >= 0 else "sub"
+    delay_ms = abs(dt_ms)
+    ph_sub = phase_at(sub, fc)
+    ph_top = phase_at(top, fc)
+    # После временного совмещения остаточная разница фаз на кроссовере:
+    # если топы задерживаем на dt, их время прихода вырастает на dt (+360*fc*dt к фазе)
+    if target == "top":
+        residual = wrap_deg(ph_sub - (ph_top + 360.0 * fc * delay_ms / 1000.0))
+    else:
+        residual = wrap_deg((ph_sub + 360.0 * fc * delay_ms / 1000.0) - ph_top)
+    return {
+        "target": target, "delay_ms": delay_ms, "samples": int(round(delay_ms * sr / 1000.0)),
+        "distance_m": delay_ms * 0.343, "sub_ms": sub_ms, "top_ms": top_ms,
+        "sub_phase": ph_sub, "top_phase": ph_top, "residual_phase_deg": residual,
+        "fc": float(fc),
+    }
 
 
 # ══════════════════════════════════════════════════════════════════════════════

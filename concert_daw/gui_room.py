@@ -7,14 +7,15 @@
 from __future__ import annotations
 
 import math
+import time
 from typing import Optional
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QGroupBox, QHBoxLayout,
-                               QHeaderView, QLabel, QMessageBox, QPushButton, QSpinBox, QSplitter,
-                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+                               QHeaderView, QLabel, QMessageBox, QProgressBar, QPushButton, QSpinBox, QSplitter,
+                               QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
 import room_eq
 from gui_layout import FlowLayout
@@ -115,6 +116,27 @@ class RoomPlot(QWidget):
             p.drawText(QPointF(x - 14, h - 6), label)
 
         d = self.data
+        if self.mode == "ir" and d.get("ir") is not None and len(d["ir"]) > 1:
+            p.setPen(QColor("#8d929a"))
+            p.drawText(QPointF(4, top + 10), "Импульсный отклик (0 — первый приход)")
+            for frac, lbl in ((1.0, "+1"), (0.0, "0"), (-1.0, "−1")):
+                y = top + (1.0 - (frac + 1.0) / 2.0) * mag_h
+                p.setPen(QPen(QColor("#2b2d31"), 1))
+                p.drawLine(QPointF(left, y), QPointF(left + plot_w, y))
+            t = d["ir_t"]
+            x0 = left + ((float(t[0]) + 2.0) / 42.0) * plot_w
+            x1 = left + ((float(t[-1]) + 2.0) / 42.0) * plot_w
+            x0, x1 = min(x0, x1), max(x0, x1)
+            p.setPen(QPen(QColor("#48dd80"), 1.5))
+            poly = QPolygonF()
+            step = max(1, len(t) // 500)
+            for tt, vv in zip(t[::step], d["ir"][::step]):
+                x = left + ((float(tt) + 2.0) / 42.0) * plot_w
+                y = top + (1.0 - (float(np.clip(vv, -1, 1)) + 1.0) / 2.0) * mag_h
+                poly.append(QPointF(x, y))
+            if len(poly) > 1:
+                p.drawPolyline(poly)
+            return
         if not d or "freq" not in d or self._sm is None:
             p.setPen(QColor("#6d717a"))
             p.drawText(self.rect().adjusted(0, 0, 0, -20), Qt.AlignCenter,
@@ -240,6 +262,12 @@ class RoomDialog(QDialog):
         self._last_seen = -1
         self._engine_noise = False
         self._engine_mic = False
+        self._auto_state = ""
+        self._auto_t0 = 0.0
+        self._st_sub = None
+        self._st_top = None
+        self._st_measuring = ""
+        self._st_t0 = 0.0
 
         self.setWindowTitle("Настройка звука — акустика и эквалайзер")
         self.resize(1180, 840)
@@ -317,6 +345,7 @@ class RoomDialog(QDialog):
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("АЧХ системы (генератор + микрофон)", "transfer")
         self.mode_combo.addItem("Спектр микрофона (RTA — любой сигнал)", "rta")
+        self.mode_combo.addItem("Импульсный отклик (задержка)", "ir")
         self.fft_combo = QComboBox()
         for n in FFT_SIZES:
             self.fft_combo.addItem(f"FFT {n // 1024}k", n)
@@ -330,12 +359,47 @@ class RoomDialog(QDialog):
             opt.addWidget(QLabel(lbl))
             opt.addWidget(w)
         opt.addWidget(self.reset_btn)
-        root.addLayout(opt)
+        # ── Вкладки сценариев: Автотест / Ручной режим / Сабы и топы ──
+        tabs = QTabWidget()
+        tab_auto = QWidget()
+        a_lay = QVBoxLayout(tab_auto)
+        a_row = FlowLayout()
+        self.auto_dur = QSpinBox()
+        self.auto_dur.setRange(4, 30)
+        self.auto_dur.setValue(8)
+        self.auto_dur.setSuffix(" с")
+        self.auto_tilt = QComboBox()
+        self.auto_tilt.addItem("Ровная АЧХ", 0.0)
+        self.auto_tilt.addItem("Домовая (−1,5 дБ/окт на ВЧ)", -1.5)
+        self.auto_boost = QDoubleSpinBox()
+        self.auto_boost.setRange(0.0, 12.0)
+        self.auto_boost.setValue(4.0)
+        self.auto_boost.setSuffix(" дБ")
+        self.auto_btn = QPushButton("▶ Начать автотест и подбор EQ")
+        self.auto_btn.setCheckable(True)
+        self.auto_btn.setStyleSheet("QPushButton:checked { background: #2f6b4f; color: white; font-weight: 700; }")
+        for lbl, w in (("Длительность замера", self.auto_dur), ("Целевая кривая", self.auto_tilt),
+                       ("Макс. подъём", self.auto_boost)):
+            a_row.addWidget(QLabel(lbl))
+            a_row.addWidget(w)
+        a_row.addWidget(self.auto_btn)
+        a_lay.addLayout(a_row)
+        self.auto_bar = QProgressBar()
+        self.auto_bar.setRange(0, 100)
+        self.auto_bar.setValue(0)
+        a_lay.addWidget(self.auto_bar)
+        self.auto_report = QLabel("Автотест сам запустит розовый шум, проверит сигнал микрофона и когерентность, "
+                                  "накопит АЧХ и подберёт параметры эквалайзера. Устройства шума и микрофона выбираются выше.")
+        self.auto_report.setWordWrap(True)
+        a_lay.addWidget(self.auto_report)
+        a_lay.addStretch(1)
+        tabs.addTab(tab_auto, "Автотест и EQ")
 
-        # ── Рекомендации EQ ──
-        eq_box = QGroupBox("Анализ и рекомендации по эквалайзеру")
-        eq_lay = QVBoxLayout(eq_box)
-        prm = FlowLayout()
+        tab_man = QWidget()
+        m_lay2 = QVBoxLayout(tab_man)
+        m_lay2.addLayout(opt)
+        prm_box = QGroupBox("Параметры подбора эквалайзера")
+        prm_lay = FlowLayout(prm_box)
         self.tilt_combo = QComboBox()
         self.tilt_combo.addItem("Ровная АЧХ", 0.0)
         self.tilt_combo.addItem("Домовая (−1,5 дБ/окт на ВЧ)", -1.5)
@@ -357,11 +421,53 @@ class RoomDialog(QDialog):
         self.fit_btn = QPushButton("Подобрать EQ")
         for lbl, w in (("Цель", self.tilt_combo), ("От", self.fmin_spin), ("До", self.fmax_spin),
                        ("Макс. подъём", self.boost_spin), ("Полос PEQ", self.bands_spin)):
-            prm.addWidget(QLabel(lbl))
-            prm.addWidget(w)
-        prm.addWidget(self.fit_btn)
-        eq_lay.addLayout(prm)
+            prm_lay.addWidget(QLabel(lbl))
+            prm_lay.addWidget(w)
+        prm_lay.addWidget(self.fit_btn)
+        m_lay2.addWidget(prm_box)
+        m_lay2.addStretch(1)
+        tabs.addTab(tab_man, "Ручной режим")
 
+        tab_st = QWidget()
+        st_lay = QVBoxLayout(tab_st)
+        st_row = FlowLayout()
+        self.sub_out = QComboBox()
+        self.top_out = QComboBox()
+        for n in range(1, 33):
+            self.sub_out.addItem(f"Out {n:02d}", n)
+            self.top_out.addItem(f"Out {n:02d}", n)
+        self.sub_out.setCurrentIndex(0)
+        self.top_out.setCurrentIndex(2)
+        self.fc_spin = QDoubleSpinBox()
+        self.fc_spin.setRange(40.0, 160.0)
+        self.fc_spin.setValue(80.0)
+        self.fc_spin.setSuffix(" Гц")
+        self.sub_btn = QPushButton("① Замерить сабы")
+        self.top_btn = QPushButton("② Замерить топы")
+        self.st_reset = QPushButton("Сброс")
+        for lbl, w in (("Выход сабов", self.sub_out), ("Выход топов", self.top_out), ("Кроссовер", self.fc_spin)):
+            st_row.addWidget(QLabel(lbl))
+            st_row.addWidget(w)
+        st_row.addWidget(self.sub_btn)
+        st_row.addWidget(self.top_btn)
+        st_row.addWidget(self.st_reset)
+        st_lay.addLayout(st_row)
+        self.sub_lbl = QLabel("Сабы: не измерены")
+        self.top_lbl = QLabel("Топы: не измерены")
+        st_lay.addWidget(self.sub_lbl)
+        st_lay.addWidget(self.top_lbl)
+        self.st_result = QLabel("Поставьте микрофон в точку прослушивания. Замерьте сабы, затем топы (по 4 с розового шума) — "
+                                "программа рассчитает задержку для совмещения по времени прихода и фазе на кроссовере. "
+                                "На графике переключите «Импульсный отклик», чтобы увидеть всплески.")
+        self.st_result.setWordWrap(True)
+        st_lay.addWidget(self.st_result)
+        st_lay.addStretch(1)
+        tabs.addTab(tab_st, "Фаза и задержка (сабы/топы)")
+        root.addWidget(tabs)
+
+        # ── Таблица рекомендаций и применение (общие для всех вкладок) ──
+        eq_box = QGroupBox("Анализ и рекомендации по эквалайзеру")
+        eq_lay = QVBoxLayout(eq_box)
         split = QSplitter(Qt.Horizontal)
         self.table = QTableWidget(0, 5)
         self.table.setHorizontalHeaderLabels(["#", "Частота, Гц", "Усиление, дБ", "Q", "Тип"])
@@ -371,7 +477,7 @@ class RoomDialog(QDialog):
 
         apply_box = QWidget()
         ap = QVBoxLayout(apply_box)
-        self.result_lbl = QLabel("Нажмите «Подобрать EQ» при достаточном накоплении сигнала (когерентность > 0,7).")
+        self.result_lbl = QLabel("Запустите автотест или замер в ручном режиме, затем подберите EQ.")
         self.result_lbl.setWordWrap(True)
         ap.addWidget(self.result_lbl)
         row1 = FlowLayout()
@@ -400,7 +506,8 @@ class RoomDialog(QDialog):
         eq_lay.addWidget(split)
         root.addWidget(eq_box)
 
-        no_focus(self.gen_btn, self.fit_btn, self.x32_btn, self.track_btn, self.copy_btn, self.reset_btn)
+        no_focus(self.gen_btn, self.fit_btn, self.x32_btn, self.track_btn, self.copy_btn, self.reset_btn,
+                 self.auto_btn, self.sub_btn, self.top_btn, self.st_reset)
         self._fill_device_lists()
         self._refresh_channel_lists()
 
@@ -422,6 +529,10 @@ class RoomDialog(QDialog):
         self.x32_btn.clicked.connect(self._apply_x32)
         self.track_btn.clicked.connect(self._apply_track)
         self.copy_btn.clicked.connect(self._copy_table)
+        self.auto_btn.toggled.connect(self._toggle_auto)
+        self.sub_btn.clicked.connect(lambda: self._start_box_measure('sub'))
+        self.top_btn.clicked.connect(lambda: self._start_box_measure('top'))
+        self.st_reset.clicked.connect(self._reset_st)
 
         self._rebuild_streams()
         self.timer = QTimer(self)
@@ -517,6 +628,11 @@ class RoomDialog(QDialog):
         import sounddevice as sd
         extra = self._wasapi_extra(idx)
         try:
+            max_ch = int(sd.query_devices(idx)["max_output_channels"])
+            ch = max(2, min(max(2, int(self._own_sig.output)), max_ch))
+        except Exception:
+            ch = max(2, int(ch))
+        try:
             return sd.OutputStream(device=idx, channels=ch, samplerate=int(self.sr), dtype="float32",
                                    latency=0.04, extra_settings=extra, callback=self._own_out_cb)
         except Exception:
@@ -544,13 +660,7 @@ class RoomDialog(QDialog):
         extra = self._wasapi_extra(idx)
 
         def cb(indata, outdata, frames, _t, _s):
-            outdata.fill(0.0)
-            sig = self._own_sig.render(frames)
-            n = min(frames, outdata.shape[0])
-            outdata[:n, 0] += sig[:n]
-            if outdata.shape[1] > 1:
-                outdata[:n, 1] += sig[:n]
-            self._ref_q.append(sig[:n].copy())
+            self._mix_own_sig(outdata, frames)
             self._on_mic_block(indata, frames)
 
         try:
@@ -564,12 +674,17 @@ class RoomDialog(QDialog):
                              dtype="float32", latency=0.04, extra_settings=extra, callback=cb)
 
     def _own_out_cb(self, outdata, frames, _t, _s) -> None:
+        self._mix_own_sig(outdata, frames)
+
+    def _mix_own_sig(self, outdata, frames: int) -> None:
         outdata.fill(0.0)
         sig = self._own_sig.render(frames)
         n = min(frames, outdata.shape[0])
-        outdata[:n, 0] += sig[:n]
-        if outdata.shape[1] > 1:
-            outdata[:n, 1] += sig[:n]
+        col = int(self._own_sig.output) - 1
+        if 0 <= col < outdata.shape[1]:
+            outdata[:n, col] += sig[:n]
+            if self._own_sig.stereo and col + 1 < outdata.shape[1]:
+                outdata[:n, col + 1] += sig[:n]
         self._ref_q.append(sig[:n].copy())
 
     def _on_mic_block(self, indata, _frames, _t=None, _s=None) -> None:
@@ -655,13 +770,7 @@ class RoomDialog(QDialog):
         extra = self._wasapi_extra(in_idx)
 
         def cb(indata, outdata, frames, _t, _s):
-            outdata.fill(0.0)
-            sig = self._own_sig.render(frames)
-            n = min(frames, outdata.shape[0])
-            outdata[:n, 0] += sig[:n]
-            if outdata.shape[1] > 1:
-                outdata[:n, 1] += sig[:n]
-            self._ref_q.append(sig[:n].copy())
+            self._mix_own_sig(outdata, frames)
             self._on_mic_block(indata, frames)
 
         return sd.Stream(device=(in_idx, out_idx), channels=(in_ch, 2), samplerate=int(self.sr),
@@ -718,6 +827,8 @@ class RoomDialog(QDialog):
 
     # ── цикл опроса ──
     def _tick(self) -> None:
+        self._tick_auto()
+        self._tick_box_measure()
         gain = 10.0 ** (self.gain_spin.value() / 20.0)
         if self._engine_mic:
             ref, mic = self.engine.read_taps(16384)
@@ -747,8 +858,9 @@ class RoomDialog(QDialog):
                 f"Референс: {res['ref_level_db']:.1f} дБ  ·  Микрофон: {res['mic_level_db']:.1f} дБ")
 
     # ── подбор и применение EQ ──
-    def _fit_eq(self) -> None:
-        res = self.analyzer.result()
+    def _fit_eq(self, res: Optional[dict] = None) -> None:
+        if not isinstance(res, dict):
+            res = self.analyzer.result()
         if not res["ready"]:
             QMessageBox.information(self, "EQ", "Сначала накопите сигнал (несколько секунд шума).")
             return
@@ -824,8 +936,184 @@ class RoomDialog(QDialog):
         QGuiApplication.clipboard().setText("\n".join(lines))
         self.result_lbl.setText("Таблица скопирована в буфер обмена.")
 
+
+    def _set_noise_route(self, out_ch: int, stereo: bool) -> None:
+        """Временная маршрутизация генератора (для замера сабов/топов) без перестроения потоков."""
+        kind = self.kind_combo.currentData()
+        lvl = self.level_spin.value()
+        if self._engine_noise:
+            self.engine.set_test_signal(True, kind, lvl, out_ch, stereo)
+        else:
+            self._own_sig.set(True, kind, lvl, out_ch, stereo)
+
+    def _restore_noise_route(self) -> None:
+        out_ch = int(self.out_combo.currentData() or 1)
+        stereo = self.stereo_chk.isChecked()
+        if self._engine_noise:
+            self.engine.set_test_signal(self.gen_btn.isChecked(), self.kind_combo.currentData(),
+                                        self.level_spin.value(), out_ch, stereo)
+        elif self.gen_btn.isChecked():
+            self._own_sig.set(True, self.kind_combo.currentData(), self.level_spin.value(), out_ch, stereo)
+
+    # ── Автотест ──
+    def _toggle_auto(self, on: bool) -> None:
+        if not on:
+            self._auto_state = ""
+            self.gen_btn.setChecked(False)
+            self.auto_bar.setValue(0)
+            self.auto_btn.setText("▶ Начать автотест и подбор EQ")
+            return
+        if self.src_combo.currentData() is None and not self.engine.is_open:
+            self.auto_btn.setChecked(False)
+            self.auto_report.setText("⚠ Основной звуковой поток закрыт и микрофон не выбран.")
+            return
+        if self._st_measuring:
+            self._st_measuring = ""
+        self.kind_combo.setCurrentIndex(0)   # розовый шум
+        self.tilt_combo.setCurrentIndex(self.auto_tilt.currentIndex())
+        self.boost_spin.setValue(self.auto_boost.value())
+        self.mode_combo.setCurrentIndex(0)
+        self._reset_avg()
+        self._auto_state = "settle"
+        self._auto_t0 = time.monotonic()
+        self.auto_btn.setText("■ Остановить автотест")
+        self.auto_bar.setValue(0)
+        self.auto_report.setText("Запуск шума и стабилизация потоков…")
+        self.gen_btn.setChecked(True)
+        if self.gen_btn.isChecked():
+            self._restore_noise_route()
+
+    def _tick_auto(self) -> None:
+        if not self._auto_state:
+            return
+        dt = time.monotonic() - self._auto_t0
+        if self._auto_state == "settle":
+            self.auto_report.setText(f"Стабилизация сигнала… {dt:.1f} с")
+            res = self.analyzer.result()
+            if dt >= 1.5 and res["ready"] and res["mic_level_db"] < -65.0:
+                self.auto_btn.setChecked(False)
+                self.auto_report.setText(
+                    f"⚠ Микрофон почти молчит ({res['mic_level_db']:.1f} дБ). Проверьте канал микрофона, "
+                    "его усиление и выход шума — автотест остановлен.")
+                return
+            if (dt >= 1.5 and res["ready"]) or dt >= 5.0:
+                self._auto_state = "measure"
+                self._auto_t0 = time.monotonic()
+                self.auto_report.setText("Идёт замер АЧХ и когерентности…")
+            return
+        if self._auto_state == "measure":
+            dur = float(self.auto_dur.value())
+            self.auto_bar.setValue(int(min(100.0, dt / dur * 100.0)))
+            self.auto_report.setText(f"Замер: {min(dt, dur):.1f} / {dur:.0f} с (шум работает)")
+            if dt >= dur:
+                self._auto_state = ""
+                res = self.analyzer.result()
+                self.gen_btn.setChecked(False)
+                self.auto_btn.blockSignals(True)
+                self.auto_btn.setChecked(False)
+                self.auto_btn.blockSignals(False)
+                self.auto_btn.setText("▶ Начать автотест и подбор EQ")
+                self._finish_auto(res)
+
+    def _finish_auto(self, res: dict) -> None:
+        band = (res["freq"] >= 80.0) & (res["freq"] <= 10000.0)
+        coh = float(np.mean(res["coh"][band])) if res["ready"] else 0.0
+        if not res["ready"] or coh < 0.20:
+            self.auto_report.setText(
+                f"⚠ Низкая когерентность ({coh:.2f}) — сигнал микрофона не совпадает с генератором "
+                "(фон, не тот канал или слишком большая задержка > 170 мс). EQ не подобран.")
+            return
+        self._fit_eq(res)
+        if not self.fit:
+            return
+        g, meas, tgt = self.fit["grid"], self.fit["measured"], self.fit["target"]
+        diff = meas - tgt
+        valid = np.isfinite(diff)
+        lines = [f"✔ Замер завершён. Средняя когерентность: {coh:.2f}, задержка: {res['delay_ms']:.2f} мс."]
+        if valid.any():
+            pk = int(np.nanargmax(np.where(valid, diff, -999)))
+            dp = int(np.nanargmin(np.where(valid, diff, 999)))
+            lines.append(f"Максимум АЧХ: {g[pk]:.0f} Гц ({diff[pk]:+.1f} дБ), минимум: {g[dp]:.0f} Гц ({diff[dp]:+.1f} дБ).")
+        if self.fit["bands"]:
+            bands_txt = ", ".join(f"{b['freq']:.0f} Гц ({b['gain']:+.1f} дБ)" for b in self.fit["bands"])
+            lines.append(f"Подобрано {len(self.fit['bands'])} полос: {bands_txt}. "
+                         f"СКО ошибки: {self.fit['rms_before']:.2f} → {self.fit['rms_after']:.2f} дБ. "
+                         "Примените EQ кнопками ниже.")
+        else:
+            lines.append("Отклонений нет — АЧХ близка к целевой, коррекция не требуется.")
+        self.auto_bar.setValue(100)
+        self.auto_report.setText("\n".join(lines))
+
+    # ── Выравнивание сабов и топов ──
+    def _start_box_measure(self, which: str) -> None:
+        if self.src_combo.currentData() is None and not self.engine.is_open:
+            self.st_result.setText("⚠ Выберите устройство микрофона или откройте звуковой поток Concert DAW.")
+            return
+        if self._auto_state:
+            self.auto_btn.setChecked(False)
+        ch = int(self.sub_out.currentData() if which == "sub" else self.top_out.currentData())
+        self.kind_combo.setCurrentIndex(0)
+        self.mode_combo.setCurrentIndex(self.mode_combo.findData("ir"))
+        self._reset_avg()
+        self._st_measuring = which
+        self._st_t0 = time.monotonic()
+        self.gen_btn.setChecked(True)
+        self._set_noise_route(ch, False)
+        self.st_result.setText(f"Замер {'сабов' if which == 'sub' else 'топов'}… 0 / 4 с (Out {ch:02d})")
+
+    def _tick_box_measure(self) -> None:
+        if not self._st_measuring:
+            return
+        dt = time.monotonic() - self._st_t0
+        which = self._st_measuring
+        if dt < 4.0:
+            self.st_result.setText(f"Замер {'сабов' if which == 'sub' else 'топов'}… {dt:.1f} / 4,0 с")
+            return
+        self._st_measuring = ""
+        res = self.analyzer.result()
+        self.gen_btn.setChecked(False)
+        self._restore_noise_route()
+        fc = float(self.fc_spin.value())
+        if not res["ready"]:
+            self.st_result.setText("⚠ Недостаточно сигнала для замера — проверьте микрофон.")
+            return
+        info = {"onset_ms": float(res["onset_ms"]), "arrival_ms": float(res["arrival_ms"]),
+                "H": res["H"], "freq": res["freq"], "phase": room_eq.phase_at(res, fc)}
+        if which == "sub":
+            self._st_sub = info
+            self.sub_lbl.setText(f"Сабы: приход {info['onset_ms']:.2f} мс, фаза на {fc:.0f} Гц: {info['phase']:+.0f}°")
+        else:
+            self._st_top = info
+            self.top_lbl.setText(f"Топы: приход {info['onset_ms']:.2f} мс, фаза на {fc:.0f} Гц: {info['phase']:+.0f}°")
+        self._update_st_result()
+
+    def _update_st_result(self) -> None:
+        if self._st_sub is None or self._st_top is None:
+            return
+        fc = float(self.fc_spin.value())
+        al = room_eq.align_sub_top(self._st_sub, self._st_top, fc, self.sr)
+        who = "ТОПЫ" if al["target"] == "top" else "САБЫ"
+        hint = ""
+        if abs(abs(al["residual_phase_deg"]) - 180.0) < 30.0:
+            hint = "\n⚠ Фазы на кроссовере почти противоположны — проверьте полярность саба или тип фильтра на пульте."
+        self.st_result.setText(
+            f"📐 Задержать {who} на {al['delay_ms']:.2f} мс "
+            f"({al['samples']} сэмплов @ {int(self.sr)} Гц, ≈ {al['distance_m']:.2f} м звука).\n"
+            f"Разница фаз на {fc:.0f} Гц после выравнивания: {al['residual_phase_deg']:+.0f}°.{hint}")
+
+    def _reset_st(self) -> None:
+        self._st_sub = self._st_top = None
+        self._st_measuring = ""
+        self.gen_btn.setChecked(False)
+        self._restore_noise_route()
+        self.sub_lbl.setText("Сабы: не измерены")
+        self.top_lbl.setText("Топы: не измерены")
+        self.st_result.setText("Замеры сброшены. Замерьте сабы и топы заново.")
+
     def closeEvent(self, e) -> None:
         # Безопасность: при закрытии раздела генератор шума всегда выключается
+        self._auto_state = ""
+        self._st_measuring = ""
         self.gen_btn.blockSignals(True)
         self.gen_btn.setChecked(False)
         self.gen_btn.blockSignals(False)
