@@ -376,6 +376,82 @@ class AudioEngine:
         self.loop_end = 0
         self._metro_click = np.zeros(0, np.float32)
         self._metro_click_hi = np.zeros(0, np.float32)
+        # Настройка звука: генератор тест-сигнала и отвод референса/микрофона (кольцевые буферы)
+        import room_eq
+        self.test_sig = room_eq.TestSignal(self.samplerate)
+        self._mic_tap_ch = 0                 # 1..32 — какой вход X-USB слушаем (0 = выкл)
+        self._ref_ring = np.zeros(65536, dtype=np.float32)
+        self._mic_ring = np.zeros(65536, dtype=np.float32)
+        self._ref_w = self._mic_w = 0
+        self._ref_r = self._mic_r = 0
+
+    # ── настройка звука: тест-сигнал и отвод входов ──────────────────────────
+    def set_test_signal(self, on: bool, kind: str = "pink", gain_db: float = -20.0,
+                        output: int = 1, stereo: bool = True) -> None:
+        if self.test_sig.sr != self.samplerate:
+            import room_eq
+            self.test_sig = room_eq.TestSignal(self.samplerate)
+        self.test_sig.set(on, kind, gain_db, output, stereo)
+
+    def set_mic_tap(self, channel: int) -> None:
+        """Какой вход X-USB (1..32) отправлять в анализатор; 0 — выключить."""
+        self._mic_tap_ch = max(0, min(32, int(channel)))
+
+    def _render_test(self, outdata: np.ndarray, frames: int) -> None:
+        sig = self.test_sig.render(frames)
+        n_out = outdata.shape[1]
+        col = self.test_sig.output - 1
+        if 0 <= col < n_out:
+            outdata[:, col] += sig
+            if self.test_sig.stereo and col + 1 < n_out:
+                outdata[:, col + 1] += sig
+        n = min(frames, self._ref_ring.size)
+        pos = self._ref_w % self._ref_ring.size
+        part = min(n, self._ref_ring.size - pos)
+        self._ref_ring[pos:pos + part] = sig[:part]
+        if part < n:
+            self._ref_ring[:n - part] = sig[part:]
+        self._ref_w += frames
+
+    def read_taps(self, max_frames: int = 8192) -> tuple[np.ndarray, np.ndarray]:
+        """Прочитать накопленные блоки референса и микрофона (вызывается из GUI-потока)."""
+        cap = self._ref_ring.size // 2
+        avail = min(self._ref_w - self._ref_r, self._mic_w - self._mic_r, max_frames)
+        if avail <= 0:
+            return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+        # Если GUI не успевал и кольцо переполнилось — синхронно пропускаем старое
+        if self._ref_w - self._ref_r > cap or self._mic_w - self._mic_r > cap:
+            newest = min(self._ref_w, self._mic_w)
+            self._ref_r = self._mic_r = newest - cap
+            avail = min(cap, max_frames)
+        out_r = np.empty(avail, dtype=np.float32)
+        out_m = np.empty(avail, dtype=np.float32)
+        rp, mp = self._ref_r % self._ref_ring.size, self._mic_r % self._mic_ring.size
+        p1 = min(avail, self._ref_ring.size - rp)
+        out_r[:p1] = self._ref_ring[rp:rp + p1]
+        out_r[p1:] = self._ref_ring[:avail - p1]
+        p2 = min(avail, self._mic_ring.size - mp)
+        out_m[:p2] = self._mic_ring[mp:mp + p2]
+        out_m[p2:] = self._mic_ring[:avail - p2]
+        self._ref_r += avail
+        self._mic_r += avail
+        return out_r, out_m
+
+    def read_ref(self, max_frames: int = 8192) -> np.ndarray:
+        """Только референс генератора (для отдельного USB-микрофона)."""
+        avail = min(self._ref_w - self._ref_r, max_frames)
+        if self._ref_w - self._ref_r > self._ref_ring.size // 2:
+            self._ref_r = self._ref_w - self._ref_ring.size // 2
+            avail = min(self._ref_ring.size // 2, max_frames)
+        if avail <= 0:
+            return np.zeros(0, dtype=np.float32)
+        out = np.empty(avail, dtype=np.float32)
+        rp = self._ref_r % self._ref_ring.size
+        p1 = min(avail, self._ref_ring.size - rp)
+        out[:p1] = self._ref_ring[rp:rp + p1]
+        out[p1:] = self._ref_ring[:avail - p1]
+        self._ref_r += avail
+        return out
 
     # ── открытие ASIO-потока ────────────────────────────────────────────────
     def open(self, device: DeviceInfo, samplerate: int, blocksize: int) -> None:
@@ -637,6 +713,16 @@ class AudioEngine:
         rec = self.recorder
         if rec is not None and rec.active:
             rec.push(indata)
+        ch = self._mic_tap_ch
+        if 0 < ch <= indata.shape[1]:
+            sig = indata[:, ch - 1]
+            n = min(frames, self._mic_ring.size)
+            pos = self._mic_w % self._mic_ring.size
+            part = min(n, self._mic_ring.size - pos)
+            self._mic_ring[pos:pos + part] = sig[:part]
+            if part < n:
+                self._mic_ring[:n - part] = sig[part:]
+            self._mic_w += frames
         self._callback(outdata, frames, time_info, status)
 
     def _callback(self, outdata: np.ndarray, frames: int, time_info, status) -> None:
@@ -652,9 +738,12 @@ class AudioEngine:
             if self.metro_on:                   # метроном на паузе — свободный ход
                 self._metro_render(outdata, self._metro_free, 0.0, frames)
                 self._metro_free += frames
-                np.clip(outdata, -1.0, 1.0, out=outdata)
             else:
                 self._metro_free = 0
+            if self.test_sig.active:
+                self._render_test(outdata, frames)
+            if self.metro_on or self.test_sig.active:
+                np.clip(outdata, -1.0, 1.0, out=outdata)
             return
 
         # ОТСЧЁТ ПЕРЕД СТАРТОМ: сначала только щелчки метронома, позиция трека стоит.
@@ -674,6 +763,8 @@ class AudioEngine:
             if start >= frames:
                 np.clip(outdata, -1.0, 1.0, out=outdata)
                 return
+        if self.test_sig.active:
+            self._render_test(outdata[start:], frames - start)
         self._render_song(outdata[start:], frames - start, song)
         if start:
             np.clip(outdata[:start], -1.0, 1.0, out=outdata[:start])

@@ -563,12 +563,17 @@ class MainWindow(QMainWindow):
         self.autocue_btn.setToolTip("Доиграть трек, остановиться и встать на начало следующего")
         self.settings_btn = QPushButton(" Настройки")
         set_icon(self.settings_btn, "settings", 18)
+        self.room_btn = QPushButton(" Настройка звука")
+        set_icon(self.room_btn, "wave", 18)
+        self.room_btn.setToolTip("Тест акустики: генератор шума, АЧХ/ФЧХ и когерентность через микрофон,\n"
+                                 "рекомендации по эквалайзеру (Ctrl+Shift+A)")
         side.addWidget(self.autocue_btn)
+        side.addWidget(self.room_btn)
         side.addWidget(self.settings_btn)
         lay.addLayout(side)
 
         no_focus(self.prev_btn, self.play_btn, self.pause_btn, self.stop_btn, self.next_btn, self.rec_btn,
-                 self.autocue_btn, self.settings_btn, self.progress, self.metro_btn, self.countin_btn,
+                 self.autocue_btn, self.settings_btn, self.room_btn, self.progress, self.metro_btn, self.countin_btn,
                  self.show_label)
         self.rec_btn.clicked.connect(self._on_rec_clicked)
         self.rec_btn.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -581,7 +586,17 @@ class MainWindow(QMainWindow):
         self.next_btn.clicked.connect(lambda: self._cue_neighbor(+1))
         self.autocue_btn.toggled.connect(self._on_autocue)
         self.settings_btn.clicked.connect(lambda: self.open_settings())
+        self.room_btn.clicked.connect(self.open_room)
         return FitScrollArea(bar)
+
+    def open_room(self) -> None:
+        from gui_room import RoomDialog
+        if getattr(self, "_room_dlg", None) is None:
+            self._room_dlg = RoomDialog(self, self)
+        self._room_dlg._refresh_channel_lists()
+        self._room_dlg.show()
+        self._room_dlg.raise_()
+        self._room_dlg.activateWindow()
 
     def _build_left_panel(self) -> QWidget:
         self.split_left = QSplitter(Qt.Vertical)        # плейлисты | треки
@@ -725,6 +740,7 @@ class MainWindow(QMainWindow):
                               ("PgDown", lambda: self._cue_neighbor(+1)),
                               ("PgUp", lambda: self._cue_neighbor(-1)),
                               ("Ctrl+,", self.open_settings),
+                              ("Ctrl+Shift+A", self.open_room),
                               ("Ctrl+E", self.open_song_editor),
                               ("Left", lambda: self._seek_relative(-5)),
                               ("Right", lambda: self._seek_relative(+5)),
