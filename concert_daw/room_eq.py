@@ -86,17 +86,15 @@ class TestSignal:
         if self.kind in self._buffers:
             buf = self._buffers[self.kind]
             out = np.empty(frames, dtype=np.float32)
-            p = self._pos
             n = buf.size
-            while p + frames > n:
-                first = n - p
-                out[:first] = buf[p:]
-                frames_left = frames - first
-                out[first:] = buf[:frames_left]
-                p = frames_left
-                return out * gain
-            out[:] = buf[p:p + frames]
-            self._pos = (p + frames) % n
+            p = self._pos % n
+            written = 0
+            while written < frames:
+                part = min(frames - written, n - p)
+                out[written:written + part] = buf[p:p + part]
+                written += part
+                p = (p + part) % n
+            self._pos = p
             return out * gain
         t = (self._pos + np.arange(frames, dtype=np.float64)) / self.sr
         self._pos += frames

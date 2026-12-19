@@ -10,7 +10,7 @@ import math
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import QPointF, Qt, QTimer
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QGroupBox, QHBoxLayout,
                                QHeaderView, QLabel, QMessageBox, QPushButton, QSpinBox, QSplitter,
@@ -141,7 +141,7 @@ class RoomPlot(QWidget):
 
         # ── нижняя панель: когерентность + ФЧХ ──
         p.setPen(QPen(QColor("#2b2d31"), 1))
-        p.drawRect(QPointF(left, sub_y), QPointF(left + plot_w, sub_y + sub_h))
+        p.drawRect(QRectF(left, sub_y, plot_w, sub_h))
         p.setPen(QColor("#8d929a"))
         p.drawText(QPointF(2, sub_y + 10), "γ²")
         p.drawText(QPointF(2, sub_y + sub_h), "°")
